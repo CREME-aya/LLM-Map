@@ -17,8 +17,8 @@ use contracts::override_types::{RejectCode, ValidateOverrideRequest, ValidateOve
 use contracts::plan::{PlanCandidates, TripPlanSnapshot};
 use contracts::route::{RouteCommitRequest, RouteCommitResult};
 use contracts::tick::{
-    DismissReason, DistanceClass, EventBody, Fix, LogEvent, PlannerCmd, SearchPriority, TapAction,
-    TextClass, ThermalStatus, TickInput, TickOutput, UiCmd, VoiceCmd, VoicePriority,
+    DismissReason, DistanceClass, EventBody, Fix, LogEvent, PlannerCmd, SearchPriority, SpeakBody,
+    TapAction, TextClass, ThermalStatus, TickInput, TickOutput, UiCmd, VoiceCmd, VoicePriority,
 };
 use contracts::{ErrorCode, RouteKey};
 use serde::Deserialize;
@@ -782,9 +782,11 @@ impl Session {
         // TODO(05 §5): utterance_token encoding is provisional.
         self.pending_voice.push(VoiceCmd::Speak {
             token: format!("{}-{at}", avoid::UNDO_UNAVAILABLE_TEMPLATE_ID),
-            priority: VoicePriority::P2,
-            template_id: avoid::UNDO_UNAVAILABLE_TEMPLATE_ID.to_owned(),
-            params: std::collections::BTreeMap::new(),
+            body: SpeakBody::Template {
+                priority: VoicePriority::P2,
+                template_id: avoid::UNDO_UNAVAILABLE_TEMPLATE_ID.to_owned(),
+                params: std::collections::BTreeMap::new(),
+            },
         });
     }
 

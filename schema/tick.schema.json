@@ -449,6 +449,27 @@
             }
           },
           "description": "Valhalla actor re-created. Does not by itself resume searching."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "at_mono_ms",
+            "kind",
+            "on"
+          ],
+          "properties": {
+            "at_mono_ms": {
+              "$ref": "common.schema.json#/$defs/MonoMs"
+            },
+            "kind": {
+              "const": "history_consent"
+            },
+            "on": {
+              "type": "boolean"
+            }
+          },
+          "description": "User consent for P3 history narration (05 §6.2, ADR-0008). Default OFF; persists across route changes."
         }
       ]
     },
@@ -749,6 +770,27 @@
               "$ref": "#/$defs/DismissReason"
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ui",
+            "poi_id",
+            "reason"
+          ],
+          "description": "Save a history POI to the 'save for later' list when P3 narration is interrupted by P0/P1 or bookmarked via L3 BMK (05 §6.2, ADR-0008).",
+          "properties": {
+            "ui": {
+              "const": "save_for_later"
+            },
+            "poi_id": {
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/SaveForLaterReason"
+            }
+          }
         }
       ]
     },
@@ -761,8 +803,15 @@
         "superseded"
       ]
     },
+    "SaveForLaterReason": {
+      "description": "interrupted = P3 narration cut off by P0/P1; bmk = bookmarked via L3 BMK (05 §6.2, ADR-0008).",
+      "enum": [
+        "interrupted",
+        "bmk"
+      ]
+    },
     "VoiceCmd": {
-      "description": "Instruction to Kotlin's single TTS queue (05 §5). No text: Kotlin renders template_id + numeric params with the same template as the screen (04 §2, ADR-0007 decision 8).",
+      "description": "Instruction to Kotlin's single TTS queue (05 §5, ADR-0008). No raw text: speak carries either {template_id, params} (fixed template, any priority) or {content_ref} (history pack narration, priority p3 ONLY — enforced by both schema and Rust type, 05 §6.2).",
       "oneOf": [
         {
           "type": "object",
@@ -774,6 +823,7 @@
             "template_id",
             "params"
           ],
+          "description": "Template-based utterance (any priority p0..p3): Kotlin renders template_id + numeric params with the same template as the screen (04 §2, ADR-0007).",
           "properties": {
             "voice": {
               "const": "speak"
@@ -793,6 +843,32 @@
               "additionalProperties": {
                 "type": "integer"
               }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "voice",
+            "token",
+            "priority",
+            "content_ref"
+          ],
+          "description": "History-pack utterance (05 §6.2, ADR-0008): content_ref is allowed ONLY with priority p3.",
+          "properties": {
+            "voice": {
+              "const": "speak"
+            },
+            "token": {
+              "type": "string",
+              "description": "Opaque utterance_token {route_key, event_id, generation} (05 §5); tts_* events echo it. TODO(schema-v1): encoding."
+            },
+            "priority": {
+              "const": "p3"
+            },
+            "content_ref": {
+              "type": "string"
             }
           }
         },

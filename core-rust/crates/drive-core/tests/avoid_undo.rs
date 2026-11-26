@@ -13,7 +13,9 @@ use contracts::facts::{AvoidOfferEvalRequest, AvoidOfferEvalResult, CandidateFac
 use contracts::horizon::{AvoidOffer, HorizonStatus};
 use contracts::override_types::{RejectCode, ValidateOverrideRequest, ValidateOverrideResult};
 use contracts::route::{RouteBundle, RouteCommitRequest};
-use contracts::tick::{Fix, PlannerCmd, SearchPriority, TickInput, TickOutput, VoiceCmd};
+use contracts::tick::{
+    Fix, PlannerCmd, SearchPriority, SpeakBody, TickInput, TickOutput, VoiceCmd,
+};
 use contracts::{ErrorCode, RouteKey, U64Str};
 use drive_core::avoid::{UndoState, UNDO_UNAVAILABLE_TEMPLATE_ID};
 use drive_core::{Session, SessionConfig};
@@ -148,8 +150,13 @@ fn undo_speaks(o: &TickOutput) -> usize {
     o.voice_cmds
         .iter()
         .filter(|v| {
-            matches!(v, VoiceCmd::Speak { template_id, .. }
-                if template_id == UNDO_UNAVAILABLE_TEMPLATE_ID)
+            matches!(
+                v,
+                VoiceCmd::Speak {
+                    body: SpeakBody::Template { template_id, .. },
+                    ..
+                } if template_id == UNDO_UNAVAILABLE_TEMPLATE_ID
+            )
         })
         .count()
 }

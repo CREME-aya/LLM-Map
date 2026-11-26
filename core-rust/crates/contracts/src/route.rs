@@ -42,7 +42,7 @@ pub struct RouteCommitRequest {
     pub bundle: RouteBundle,
 }
 
-/// `RouteBundle = { route_key, eta_ms, length_cm, legs[] }`.
+/// `RouteBundle = { route_key, eta_ms, length_cm, legs[], history_pois?[] }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteBundle {
@@ -55,6 +55,42 @@ pub struct RouteBundle {
     /// Total length (cm) = sum of the legs' `length_cm`.
     pub length_cm: u32,
     pub legs: Vec<Leg>,
+    /// Optional history narration POIs along this route corridor (05 §6.2, 04 §3.1).
+    /// Omitted or empty when `history_consent` is OFF.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_pois: Vec<HistoryPoi>,
+}
+
+/// One history narration POI along the committed route (05 §6.2, 04 §3.1).
+/// Raw narration text never crosses the boundary: only `content_ref` and `duration_ms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryPoi {
+    pub poi_id: String,
+    /// Route-wide position from the route start (cm), same axis as `Maneuver.anchor.along_route_cm`.
+    pub along_route_cm: u32,
+    /// Pre-authored editions stored in the history pack (at least one: `short` and/or `summary`).
+    #[serde(deserialize_with = "non_empty_versions")]
+    pub versions: Vec<HistoryPoiVersion>,
+}
+
+/// One pre-authored edition of a `HistoryPoi` in the history pack (05 §6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryPoiVersion {
+    pub kind: HistoryVersionKind,
+    /// Opaque reference into the history pack (POI ID + edition). Kotlin resolves it to text.
+    pub content_ref: String,
+    /// Estimated spoken duration (ms) used to check fit in the available window.
+    pub duration_ms: u32,
+}
+
+/// Narration edition in the history pack (05 §6.2): short (~12 s max) or 1-sentence summary (~4–7 s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryVersionKind {
+    Short,
+    Summary,
 }
 
 /// One leg. Distances exist both per leg (`seg_along_cm`, from the leg start) and for the
@@ -194,6 +230,16 @@ fn bearings_cdeg<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u16>, D::Error> 
         return Err(serde::de::Error::custom(format!(
             "bearing_cdeg out of range (0..=35999): {b}"
         )));
+    }
+    Ok(v)
+}
+
+fn non_empty_versions<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<HistoryPoiVersion>, D::Error> {
+    let v = Vec::<HistoryPoiVersion>::deserialize(d)?;
+    if v.is_empty() {
+        return Err(serde::de::Error::custom(
+            "history_pois[].versions must contain at least one version",
+        ));
     }
     Ok(v)
 }

@@ -1,0 +1,1 @@
+{"voice_cmds": [{"voice": "speak", "token": "t", "priority": "p1", "content_ref": "hist:jp-kanto:poi-honmachi:short"}], "ui_cmds": [], "planner_cmds": [], "next_wake_mono_ms": null, "log": []}

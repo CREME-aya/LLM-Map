@@ -320,8 +320,8 @@ fn rust_mirror_agrees_on_evidence() {
 mod tick {
     use super::*;
     use contracts::tick::{
-        DismissReason, DistanceClass, Event, LogEvent, PlannerCmd, RankReason, SearchPriority,
-        TickInput, TickOutput, UiCmd, VoiceCmd, VoicePriority,
+        DismissReason, DistanceClass, Event, LogEvent, PlannerCmd, RankReason, SaveForLaterReason,
+        SearchPriority, SpeakBody, TickInput, TickOutput, UiCmd, VoiceCmd, VoicePriority,
     };
 
     fn rk() -> contracts::RouteKey {
@@ -545,6 +545,14 @@ mod tick {
                         target_id: "o1".into(),
                         reason: DismissReason::Superseded,
                     },
+                    UiCmd::SaveForLater {
+                        poi_id: "poi-1".into(),
+                        reason: SaveForLaterReason::Interrupted,
+                    },
+                    UiCmd::SaveForLater {
+                        poi_id: "poi-2".into(),
+                        reason: SaveForLaterReason::Bmk,
+                    },
                 ],
                 planner_cmds: planner_cmds.clone(),
                 next_wake_mono_ms: next_wake,
@@ -655,6 +663,13 @@ mod tick {
             .collect())
         );
         assert_eq!(
+            names("SaveForLaterReason"),
+            ser([SaveForLaterReason::Interrupted, SaveForLaterReason::Bmk]
+                .iter()
+                .map(|x| serde_json::to_value(x).unwrap())
+                .collect())
+        );
+        assert_eq!(
             names("SearchOutcome"),
             ser([
                 SearchOutcome::Ok,
@@ -719,7 +734,7 @@ mod tick {
         }
         fixture_kinds.sort();
         assert_eq!(schema_kinds, fixture_kinds);
-        assert_eq!(schema_kinds.len(), 16, "v2 has 16 event kinds");
+        assert_eq!(schema_kinds.len(), 17, "v2 has 17 event kinds");
     }
 
     /// Unknown fields: for every event kind (and TickInput / Fix / PlannerCmd / TickOutput /
@@ -744,7 +759,7 @@ mod tick {
             );
             kinds += 1;
         }
-        assert_eq!(kinds, 16);
+        assert_eq!(kinds, 17);
         let fix = serde_json::json!({"now_mono_ms":1,"fix":{"at_mono_ms":1,"lat_e7":0,"lon_e7":0,"acc_cm":100,"alt":2}});
         let top = serde_json::json!({"now_mono_ms":1,"extra":true});
         for bad in [fix, top] {
@@ -780,13 +795,21 @@ mod tick {
         .into_iter()
         .map(|priority| VoiceCmd::Speak {
             token: "t1".into(),
-            priority,
-            template_id: "turn".into(),
-            params: [("distance_m".to_string(), 200), ("delta_eta_ms".into(), -1)]
-                .into_iter()
-                .collect(),
+            body: SpeakBody::Template {
+                priority,
+                template_id: "turn".into(),
+                params: [("distance_m".to_string(), 200), ("delta_eta_ms".into(), -1)]
+                    .into_iter()
+                    .collect(),
+            },
         })
         .collect();
+        v.push(VoiceCmd::Speak {
+            token: "t2".into(),
+            body: SpeakBody::ContentRef {
+                content_ref: "hist:jp-kanto:poi-1:short".into(),
+            },
+        });
         v.push(VoiceCmd::Stop { token: "t0".into() });
         v
     }
@@ -823,6 +846,14 @@ mod tick {
                 target_id: "o".into(),
                 reason: DismissReason::Expired,
             },
+            UiCmd::SaveForLater {
+                poi_id: "poi-1".into(),
+                reason: SaveForLaterReason::Interrupted,
+            },
+            UiCmd::SaveForLater {
+                poi_id: "poi-2".into(),
+                reason: SaveForLaterReason::Bmk,
+            },
         ]
         .iter()
         .map(|c| serde_json::to_value(c).unwrap())
@@ -840,6 +871,12 @@ mod tick {
         assert_eq!(tags("UiCmd", "ui"), serde_tags(&uis, "ui"));
         for v in &voices {
             assert_eq!(errors(&voice, v), Vec::<String>::new(), "{v}");
+            assert_eq!(
+                &serde_json::to_value(serde_json::from_value::<VoiceCmd>(v.clone()).unwrap())
+                    .unwrap(),
+                v,
+                "round trip {v}"
+            );
             let mut bad = v.clone();
             bad["text"] = Value::from("raw text");
             assert!(!voice.is_valid(&bad), "{bad}");
@@ -860,6 +897,170 @@ mod tick {
         let gone = serde_json::json!({"ui": "show_checking_route"});
         assert!(!ui.is_valid(&gone));
         assert!(serde_json::from_value::<UiCmd>(gone).is_err());
+    }
+
+    /// `VoiceCmd::Speak` (ADR-0008, 05 §6.2):
+    /// - `{template_id, params}` is accepted for p0..p3.
+    /// - `{content_ref}` is accepted ONLY for `priority: "p3"` (p0/p1/p2 rejected by BOTH schema & serde).
+    /// - Combining `{template_id, params}` with `content_ref`, omitting both, partial fields,
+    ///   or null fields are all rejected by BOTH schema & serde.
+    #[test]
+    fn voice_cmd_speak_oneof_and_p3_only_content_ref() {
+        let voice = tick_def("VoiceCmd");
+
+        // Valid: p3 + content_ref
+        let p3_ref = serde_json::json!({
+            "voice": "speak",
+            "token": "rk1:p3:1",
+            "priority": "p3",
+            "content_ref": "hist:jp-kanto:poi-1:short"
+        });
+        assert_eq!(errors(&voice, &p3_ref), Vec::<String>::new());
+        let parsed: VoiceCmd = serde_json::from_value(p3_ref.clone()).unwrap();
+        assert_eq!(parsed.priority(), Some(VoicePriority::P3));
+        assert_eq!(parsed.token(), "rk1:p3:1");
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), p3_ref);
+
+        // Valid: p0..p3 + template_id + params
+        for p in ["p0", "p1", "p2", "p3"] {
+            let tmpl = serde_json::json!({
+                "voice": "speak",
+                "token": "t",
+                "priority": p,
+                "template_id": "undo_unavailable",
+                "params": {}
+            });
+            assert_eq!(errors(&voice, &tmpl), Vec::<String>::new(), "{p}");
+            let parsed: VoiceCmd = serde_json::from_value(tmpl.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), tmpl);
+        }
+
+        // Invalid: content_ref with non-p3 priority (p0, p1, p2)
+        for p in ["p0", "p1", "p2"] {
+            let bad = serde_json::json!({
+                "voice": "speak",
+                "token": "t",
+                "priority": p,
+                "content_ref": "hist:jp-kanto:poi-1:short"
+            });
+            assert!(
+                !voice.is_valid(&bad),
+                "schema must reject content_ref on {p}"
+            );
+            assert!(
+                serde_json::from_value::<VoiceCmd>(bad).is_err(),
+                "serde must reject content_ref on {p}"
+            );
+        }
+
+        // Invalid: mixed, missing, partial, null, wrong type, unknown field
+        for bad in [
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "template_id": "x", "params": {}, "content_ref": "hist:1"
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3"
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "template_id": "x"
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "params": {}
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "content_ref": "hist:1", "template_id": "x"
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "content_ref": "hist:1", "params": {}
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "content_ref": "hist:1", "template_id": null
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "content_ref": "hist:1", "params": null
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "template_id": "x", "params": {}, "content_ref": null
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "content_ref": 123
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t", "priority": "p3",
+                "content_ref": "hist:1", "text": "raw"
+            }),
+            serde_json::json!({
+                "voice": "speak", "priority": "p3",
+                "content_ref": "hist:1"
+            }),
+            serde_json::json!({
+                "voice": "speak", "token": "t",
+                "content_ref": "hist:1"
+            }),
+        ] {
+            assert!(!voice.is_valid(&bad), "schema must reject {bad}");
+            assert!(
+                serde_json::from_value::<VoiceCmd>(bad.clone()).is_err(),
+                "serde must reject {bad}"
+            );
+        }
+    }
+
+    /// `history_consent{on: bool}` event and `ui_cmds.save_for_later{poi_id, reason}`:
+    /// schema and serde agree on valid and invalid cases (ADR-0008, 05 §6.2).
+    #[test]
+    fn history_consent_and_save_for_later_agree_with_schema() {
+        let event = tick_def("Event");
+        for on in [true, false] {
+            let v = serde_json::json!({"at_mono_ms": 10, "kind": "history_consent", "on": on});
+            assert_eq!(errors(&event, &v), Vec::<String>::new());
+            let parsed: Event = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), v);
+        }
+        for bad in [
+            serde_json::json!({"at_mono_ms": 10, "kind": "history_consent"}),
+            serde_json::json!({"at_mono_ms": 10, "kind": "history_consent", "on": "true"}),
+            serde_json::json!({"at_mono_ms": 10, "kind": "history_consent", "on": 1}),
+            serde_json::json!({"at_mono_ms": 10, "kind": "history_consent", "on": null}),
+            serde_json::json!({"at_mono_ms": 10, "kind": "history_consent", "on": true, "extra": 1}),
+        ] {
+            assert!(!event.is_valid(&bad), "schema must reject {bad}");
+            assert!(
+                serde_json::from_value::<Event>(bad.clone()).is_err(),
+                "serde must reject {bad}"
+            );
+        }
+
+        let ui = tick_def("UiCmd");
+        for reason in ["interrupted", "bmk"] {
+            let v =
+                serde_json::json!({"ui": "save_for_later", "poi_id": "poi-1", "reason": reason});
+            assert_eq!(errors(&ui, &v), Vec::<String>::new());
+            let parsed: UiCmd = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), v);
+        }
+        for bad in [
+            serde_json::json!({"ui": "save_for_later", "poi_id": "poi-1"}),
+            serde_json::json!({"ui": "save_for_later", "reason": "bmk"}),
+            serde_json::json!({"ui": "save_for_later", "poi_id": "poi-1", "reason": "manual"}),
+            serde_json::json!({"ui": "save_for_later", "poi_id": 42, "reason": "bmk"}),
+            serde_json::json!({"ui": "save_for_later", "poi_id": "poi-1", "reason": "bmk", "extra": 1}),
+        ] {
+            assert!(!ui.is_valid(&bad), "schema must reject {bad}");
+            assert!(
+                serde_json::from_value::<UiCmd>(bad.clone()).is_err(),
+                "serde must reject {bad}"
+            );
+        }
     }
 
     /// `planner_cmds.start` carries a required `distance_class`; every serde Start passes
@@ -963,6 +1164,100 @@ fn rust_mirror_agrees_on_route_bundle() {
             serde_json::from_value::<contracts::route::RouteCommitRequest>(v.clone()).is_ok(),
             ok,
             "{v}"
+        );
+    }
+}
+
+/// `route_bundle.history_pois` (05 §6.2, 04 §3.1): optional (omitted or empty `[]` both
+/// valid), `HistoryVersionKind` matches schema (`short | summary`), and invalid POIs or
+/// versions are rejected by BOTH `route-bundle.schema.json` and `contracts::route`.
+#[test]
+fn route_bundle_history_pois_agree_with_schema() {
+    use contracts::route::{HistoryVersionKind, RouteBundle};
+    let doc = load(&schema_dir().join("route-bundle.schema.json"));
+    let mut schema_kinds: Vec<String> = doc["$defs"]["HistoryVersionKind"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    schema_kinds.sort();
+    let mut serde_kinds: Vec<String> = [HistoryVersionKind::Short, HistoryVersionKind::Summary]
+        .iter()
+        .map(|k| {
+            serde_json::to_value(k)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    serde_kinds.sort();
+    assert_eq!(schema_kinds, serde_kinds);
+
+    let bundle_schema = compile("route-bundle");
+    let base = minimal_bundle();
+
+    // Omitted history_pois -> valid, empty vec, omitted on serialize
+    assert!(base.get("history_pois").is_none());
+    let parsed: RouteBundle = serde_json::from_value(base.clone()).unwrap();
+    assert!(parsed.history_pois.is_empty());
+    assert!(serde_json::to_value(&parsed)
+        .unwrap()
+        .get("history_pois")
+        .is_none());
+
+    // Explicit empty array (Kotlin sends empty when consent OFF) -> valid on both sides
+    let mut empty_pois = base.clone();
+    empty_pois["history_pois"] = serde_json::json!([]);
+    assert_eq!(errors(&bundle_schema, &empty_pois), Vec::<String>::new());
+    let parsed_empty: RouteBundle = serde_json::from_value(empty_pois).unwrap();
+    assert!(parsed_empty.history_pois.is_empty());
+
+    // Valid POIs: short only, summary only, and both
+    let mut with_pois = base.clone();
+    with_pois["history_pois"] = serde_json::json!([
+        {
+            "poi_id": "poi-1",
+            "along_route_cm": 12000,
+            "versions": [
+                {"kind": "short", "content_ref": "hist:p1:short", "duration_ms": 11000},
+                {"kind": "summary", "content_ref": "hist:p1:summary", "duration_ms": 5000}
+            ]
+        },
+        {
+            "poi_id": "poi-2",
+            "along_route_cm": 25000,
+            "versions": [
+                {"kind": "summary", "content_ref": "hist:p2:summary", "duration_ms": 6000}
+            ]
+        }
+    ]);
+    assert_eq!(errors(&bundle_schema, &with_pois), Vec::<String>::new());
+    let parsed_pois: RouteBundle = serde_json::from_value(with_pois.clone()).unwrap();
+    assert_eq!(parsed_pois.history_pois.len(), 2);
+    assert_eq!(serde_json::to_value(&parsed_pois).unwrap(), with_pois);
+
+    // Invalid history_pois variants -> rejected by BOTH schema and serde
+    for bad_pois in [
+        serde_json::json!(null),
+        serde_json::json!([{"along_route_cm": 1000, "versions": [{"kind": "short", "content_ref": "c", "duration_ms": 1000}]}]),
+        serde_json::json!([{"poi_id": "p", "versions": [{"kind": "short", "content_ref": "c", "duration_ms": 1000}]}]),
+        serde_json::json!([{"poi_id": "p", "along_route_cm": -1, "versions": [{"kind": "short", "content_ref": "c", "duration_ms": 1000}]}]),
+        serde_json::json!([{"poi_id": "p", "along_route_cm": 4294967296_u64, "versions": [{"kind": "short", "content_ref": "c", "duration_ms": 1000}]}]),
+        serde_json::json!([{"poi_id": "p", "along_route_cm": 1000, "versions": []}]),
+        serde_json::json!([{"poi_id": "p", "along_route_cm": 1000, "versions": [{"kind": "long", "content_ref": "c", "duration_ms": 1000}]}]),
+        serde_json::json!([{"poi_id": "p", "along_route_cm": 1000, "versions": [{"kind": "short", "duration_ms": 1000}]}]),
+        serde_json::json!([{"poi_id": "p", "along_route_cm": 1000, "versions": [{"kind": "short", "content_ref": "c", "duration_ms": -1}]}]),
+        serde_json::json!([{"poi_id": "p", "along_route_cm": 1000, "versions": [{"kind": "short", "content_ref": "c", "duration_ms": 1000, "text": "raw"}]}]),
+        serde_json::json!([{"poi_id": "p", "along_route_cm": 1000, "versions": [{"kind": "short", "content_ref": "c", "duration_ms": 1000}], "extra": 1}]),
+    ] {
+        let mut bad = base.clone();
+        bad["history_pois"] = bad_pois;
+        assert!(!bundle_schema.is_valid(&bad), "schema must reject {bad}");
+        assert!(
+            serde_json::from_value::<RouteBundle>(bad.clone()).is_err(),
+            "serde must reject {bad}"
         );
     }
 }

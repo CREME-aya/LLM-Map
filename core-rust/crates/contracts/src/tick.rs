@@ -220,6 +220,11 @@ pub enum EventBody {
     /// Kotlin re-created the Valhalla actor. Does NOT by itself resume searching
     /// (03 §3.1: the slot is freed only by the real `search_finished`).
     EngineReset {},
+    /// User consent for P3 history narration (05 §6.2, ADR-0008). Default OFF; persists
+    /// across route changes.
+    HistoryConsent {
+        on: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -450,6 +455,12 @@ pub enum UiCmd {
         target_id: String,
         reason: DismissReason,
     },
+    /// Save a history POI to the "save for later" list (05 §6.2, ADR-0008): when P3
+    /// narration is interrupted by P0/P1 (`interrupted`) or bookmarked via L3 `BMK` (`bmk`).
+    SaveForLater {
+        poi_id: String,
+        reason: SaveForLaterReason,
+    },
 }
 
 /// Why a shown item is removed; only the cases docs v1.2 name.
@@ -466,26 +477,178 @@ pub enum DismissReason {
     Superseded,
 }
 
-/// Voice command for Kotlin's single TTS queue (05 §5). The text is never in the command:
-/// Kotlin renders `template_id` + numeric `params` with its templates, the same wording as
-/// the screen (04 §2 `AvoidOffer.summary`, ADR-0007 decision 8). No raw text crosses the
-/// boundary (and so none reaches the log, ADR-0008 decision 7).
+/// Why a history POI is saved to the "save for later" list (05 §6.2, ADR-0008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveForLaterReason {
+    /// P3 narration was interrupted by P0/P1.
+    Interrupted,
+    /// User bookmarked via L3 `BMK`.
+    Bmk,
+}
+
+/// Voice command for Kotlin's single TTS queue (05 §5, ADR-0008). Raw text never crosses
+/// the boundary (and so none reaches the log, ADR-0008 decision 7): `Speak` carries either
+/// `{template_id, params}` (fixed template, any priority) or `{content_ref}` (history-pack
+/// narration, **P3 only** — enforced by `SpeakBody` at compile time, by `Deserialize` at
+/// runtime → `E_SCHEMA`, and by `tick.schema.json`).
 /// TODO(abi-v1): tag field name `voice` is provisional.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "voice", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceCmd {
     /// Start an utterance. Kotlin reports `tts_started` / `tts_done` / `tts_stopped` with
     /// the same `token`; callbacks of older generations are ignored (05 §5).
-    Speak {
-        token: String,
+    Speak { token: String, body: SpeakBody },
+    /// Silence the utterance now (P3 on P0/P1 / call / off-route / stop operation, 05 §5).
+    /// Kotlin must not wait for `onStop` before the next P1 (05 §5 TTS safety rule).
+    Stop { token: String },
+}
+
+/// Exclusive payload of `VoiceCmd::Speak` (ADR-0008, 05 §6.2).
+///
+/// Encoding `priority` inside `Template` and fixing `ContentRef` to `VoicePriority::P3`
+/// makes it impossible in Rust to construct a non-P3 `content_ref` utterance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeakBody {
+    /// Fixed template rendered by Kotlin with the same wording as the screen (04 §2, ADR-0007).
+    Template {
         priority: VoicePriority,
         template_id: String,
         /// Numbers only (ids are in `token` / `template_id`). Sorted keys: deterministic.
         params: std::collections::BTreeMap<String, i64>,
     },
-    /// Silence the utterance now (P3 on P0/P1 / call / off-route / stop operation, 05 §5).
-    /// Kotlin must not wait for `onStop` before the next P1 (05 §5 TTS safety rule).
-    Stop { token: String },
+    /// History-pack narration reference (05 §6.2). Always `priority: p3`.
+    ContentRef { content_ref: String },
+}
+
+impl SpeakBody {
+    pub fn priority(&self) -> VoicePriority {
+        match self {
+            Self::Template { priority, .. } => *priority,
+            Self::ContentRef { .. } => VoicePriority::P3,
+        }
+    }
+}
+
+impl VoiceCmd {
+    pub fn token(&self) -> &str {
+        match self {
+            Self::Speak { token, .. } | Self::Stop { token } => token,
+        }
+    }
+
+    pub fn priority(&self) -> Option<VoicePriority> {
+        match self {
+            Self::Speak { body, .. } => Some(body.priority()),
+            Self::Stop { .. } => None,
+        }
+    }
+}
+
+impl Serialize for VoiceCmd {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Speak {
+                token,
+                body:
+                    SpeakBody::Template {
+                        priority,
+                        template_id,
+                        params,
+                    },
+            } => {
+                let mut m = s.serialize_map(Some(5))?;
+                m.serialize_entry("voice", "speak")?;
+                m.serialize_entry("token", token)?;
+                m.serialize_entry("priority", priority)?;
+                m.serialize_entry("template_id", template_id)?;
+                m.serialize_entry("params", params)?;
+                m.end()
+            }
+            Self::Speak {
+                token,
+                body: SpeakBody::ContentRef { content_ref },
+            } => {
+                let mut m = s.serialize_map(Some(4))?;
+                m.serialize_entry("voice", "speak")?;
+                m.serialize_entry("token", token)?;
+                m.serialize_entry("priority", &VoicePriority::P3)?;
+                m.serialize_entry("content_ref", content_ref)?;
+                m.end()
+            }
+            Self::Stop { token } => {
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("voice", "stop")?;
+                m.serialize_entry("token", token)?;
+                m.end()
+            }
+        }
+    }
+}
+
+fn non_null_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn non_null_params<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<std::collections::BTreeMap<String, i64>>, D::Error> {
+    std::collections::BTreeMap::<String, i64>::deserialize(d).map(Some)
+}
+
+impl<'de> Deserialize<'de> for VoiceCmd {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "voice", rename_all = "snake_case", deny_unknown_fields)]
+        enum Raw {
+            Speak {
+                token: String,
+                priority: VoicePriority,
+                #[serde(default, deserialize_with = "non_null_string")]
+                template_id: Option<String>,
+                #[serde(default, deserialize_with = "non_null_params")]
+                params: Option<std::collections::BTreeMap<String, i64>>,
+                #[serde(default, deserialize_with = "non_null_string")]
+                content_ref: Option<String>,
+            },
+            Stop {
+                token: String,
+            },
+        }
+        match Raw::deserialize(d)? {
+            Raw::Stop { token } => Ok(Self::Stop { token }),
+            Raw::Speak {
+                token,
+                priority,
+                template_id,
+                params,
+                content_ref,
+            } => match (template_id, params, content_ref) {
+                (Some(template_id), Some(params), None) => Ok(Self::Speak {
+                    token,
+                    body: SpeakBody::Template {
+                        priority,
+                        template_id,
+                        params,
+                    },
+                }),
+                (None, None, Some(content_ref)) => {
+                    if priority != VoicePriority::P3 {
+                        return Err(serde::de::Error::custom(format!(
+                            "VoiceCmd::Speak with content_ref requires priority p3, got {priority:?}"
+                        )));
+                    }
+                    Ok(Self::Speak {
+                        token,
+                        body: SpeakBody::ContentRef { content_ref },
+                    })
+                }
+                _ => Err(serde::de::Error::custom(
+                    "VoiceCmd::Speak requires either {template_id, params} or {content_ref} (exclusively)",
+                )),
+            },
+        }
+    }
 }
 
 /// `P0 > P1 > P2 > P3` (05 §5). `Ord` follows it (higher wins); variant order below is

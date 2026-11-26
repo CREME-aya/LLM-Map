@@ -43,6 +43,8 @@ fn all_v2_event_kinds_parse() {
         r#"{"kind":"call_state","active":true}"#.into(),
         format!(r#"{{"kind":"search_finished","req_id":"r1","route_key":{rk},"graph_version":"g","outcome":"cancelled","engine_ms":12}}"#),
         r#"{"kind":"engine_reset"}"#.into(),
+        r#"{"kind":"history_consent","on":true}"#.into(),
+        r#"{"kind":"history_consent","on":false}"#.into(),
     ];
     for e in &events {
         let with_at = format!(r#"{{"at_mono_ms":5,{}"#, &e[1..]);
@@ -196,4 +198,61 @@ fn fix_is_integer_and_range_checked() {
     let back = serde_json::to_value(parse(&format!("{{{base}}}")).unwrap()).unwrap();
     assert_eq!(back["fix"]["lat_e7"], 356812345);
     assert!(back["fix"].get("bearing_cdeg").is_none());
+}
+
+#[test]
+fn voice_cmd_speak_rejects_duplicate_keys_and_non_p3_content_ref() {
+    // Valid P3 content_ref round-trip
+    let p3 = r#"{"voice":"speak","token":"t1","priority":"p3","content_ref":"hist:poi1:short"}"#;
+    let cmd: VoiceCmd = serde_json::from_str(p3).unwrap();
+    assert_eq!(
+        cmd,
+        VoiceCmd::Speak {
+            token: "t1".into(),
+            body: SpeakBody::ContentRef {
+                content_ref: "hist:poi1:short".into(),
+            },
+        }
+    );
+    assert_eq!(serde_json::to_string(&cmd).unwrap(), p3);
+
+    // Invalid: non-p3 with content_ref, mixed, missing, duplicate keys
+    for bad in [
+        r#"{"voice":"speak","token":"t","priority":"p0","content_ref":"hist:1"}"#,
+        r#"{"voice":"speak","token":"t","priority":"p1","content_ref":"hist:1"}"#,
+        r#"{"voice":"speak","token":"t","priority":"p2","content_ref":"hist:1"}"#,
+        r#"{"voice":"speak","token":"t","priority":"p3","template_id":"x","params":{},"content_ref":"hist:1"}"#,
+        r#"{"voice":"speak","token":"t","priority":"p3"}"#,
+        r#"{"voice":"speak","token":"t","priority":"p3","content_ref":"a","content_ref":"b"}"#,
+        r#"{"voice":"speak","token":"t","token":"t2","priority":"p3","content_ref":"a"}"#,
+    ] {
+        assert!(serde_json::from_str::<VoiceCmd>(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn save_for_later_ui_cmd_round_trips_and_rejects_invalid() {
+    for (reason_str, reason) in [
+        ("interrupted", SaveForLaterReason::Interrupted),
+        ("bmk", SaveForLaterReason::Bmk),
+    ] {
+        let s = format!(r#"{{"ui":"save_for_later","poi_id":"poi-1","reason":"{reason_str}"}}"#);
+        let cmd: UiCmd = serde_json::from_str(&s).unwrap();
+        assert_eq!(
+            cmd,
+            UiCmd::SaveForLater {
+                poi_id: "poi-1".into(),
+                reason,
+            }
+        );
+        assert_eq!(serde_json::to_string(&cmd).unwrap(), s);
+    }
+    for bad in [
+        r#"{"ui":"save_for_later","poi_id":"poi-1","reason":"other"}"#,
+        r#"{"ui":"save_for_later","poi_id":"poi-1"}"#,
+        r#"{"ui":"save_for_later","reason":"bmk"}"#,
+        r#"{"ui":"save_for_later","poi_id":"poi-1","reason":"bmk","extra":1}"#,
+    ] {
+        assert!(serde_json::from_str::<UiCmd>(bad).is_err(), "{bad}");
+    }
 }
