@@ -23,10 +23,13 @@ use contracts::tick::{LogEvent, SaveForLaterReason, UiCmd, VoiceCmd};
 use contracts::RouteKey;
 use std::collections::BTreeSet;
 
-/// Provisional dictionary words for stopping P3 history commentary (05 §3.2 / §6.2).
-pub const DICT_STOP: &[&str] = &["やめて", "止めて", "とめて", "キャンセル", "ストップ"];
+/// Dictionary words for stopping P3 history commentary ONLY while P3 is `Speaking`
+/// (05 §6.2, `94ef3b6`; canonical list in `schema/slm/expected_codes.json`
+/// `deterministic_prefilter.context_scoped_matches.P3_STOP.phrases`).
+/// `"キャンセル"` is intentionally excluded (always `CXL`).
+pub const DICT_STOP: &[&str] = &["やめて", "止めて", "とめて", "ストップ"];
 
-/// True when `dict_norm` is a stop phrase for P3 history commentary.
+/// True when `dict_norm` is a P3 stop phrase (effective only while P3 is `Speaking`).
 pub fn is_dict_stop(norm: &str) -> bool {
     DICT_STOP.contains(&norm.trim())
 }
@@ -166,6 +169,13 @@ impl HistoryScheduler {
 
     pub fn consent(&self) -> bool {
         self.consent
+    }
+
+    /// True iff any POI is currently in the `Speaking` state (05 §6.2 dispatch criterion).
+    pub fn is_speaking(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e.state, PoiState::Speaking { .. }))
     }
 
     pub fn poi_state(&self, poi_id: &str) -> Option<&PoiState> {
@@ -342,8 +352,19 @@ impl HistoryScheduler {
         self.interrupt_speaking(at, "audio_focus_lost", voice_cmds, ui_cmds, log);
     }
 
-    /// User explicitly requested stop (e.g. dict `"やめて"` / `"キャンセル"`): expires
-    /// Speaking / Pending without `save_for_later` (05 §6.2).
+    /// `EventBody::AudioFocusGained {}`.
+    /// Clears the `audio_focus_lost` suppression so future/pending P3 POIs may start.
+    /// Interrupted POIs are never resumed (05 §6.2, `94ef3b6`).
+    pub fn on_audio_focus_gained(&mut self, at: u64, log: &mut Vec<LogEvent>) {
+        if self.audio_focus_lost {
+            self.audio_focus_lost = false;
+            log.push(log_at(at, "audio_focus_gained", None));
+        }
+    }
+
+    /// User explicitly requested stop while P3 is `Speaking` (e.g. dict `"やめて"` / `"ストップ"`):
+    /// stops only `Speaking` POIs (`Expired` + `VoiceCmd::Stop`, no `save_for_later`, 05 §6.2).
+    /// Never expires `Pending` POIs.
     pub fn on_user_stop(
         &mut self,
         at: u64,
@@ -351,28 +372,16 @@ impl HistoryScheduler {
         log: &mut Vec<LogEvent>,
     ) {
         for e in &mut self.entries {
-            match &e.state {
-                PoiState::Speaking { token, .. } => {
-                    let tok = token.clone();
-                    e.state = PoiState::Expired;
-                    voice_cmds.push(VoiceCmd::Stop { token: tok });
-                    self.speaking_p1_wake_ms = None;
-                    log.push(log_at(
-                        at,
-                        "p3_expired",
-                        Some(format!("poi_id={} reason=user_stop", e.poi.poi_id)),
-                    ));
-                }
-                PoiState::Pending { .. } => {
-                    e.state = PoiState::Expired;
-                    self.blocked_window_wake_ms = None;
-                    log.push(log_at(
-                        at,
-                        "p3_expired",
-                        Some(format!("poi_id={} reason=user_stop", e.poi.poi_id)),
-                    ));
-                }
-                _ => {}
+            if let PoiState::Speaking { token, .. } = &e.state {
+                let tok = token.clone();
+                e.state = PoiState::Expired;
+                voice_cmds.push(VoiceCmd::Stop { token: tok });
+                self.speaking_p1_wake_ms = None;
+                log.push(log_at(
+                    at,
+                    "p3_expired",
+                    Some(format!("poi_id={} reason=user_stop", e.poi.poi_id)),
+                ));
             }
         }
     }

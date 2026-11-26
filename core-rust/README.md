@@ -115,7 +115,6 @@ Not defined because docs do not (TODO, needs a docs decision first):
 - `show_avoid_offer` / `horizon_update`: the chip (`HorizonEntry.avoid_offer`) and the 3-ahead
   cards come from `TickOutput.horizon`, the single source (04 §1); a separate UiCmd would duplicate it.
 - The crossfade switch of an avoid chip (04 §4.3 item 3).
-- Audio focus recovery event (`audio_focus_gained` is not in ADR-0008 / `tick.schema.json`; once `audio_focus_lost` arrives, P3 stays suppressed).
 - Thermal / low-memory degradation notices (05 §3.1), Tier 0 fallback chips after an SLM timeout (05 §3.2).
 - The `utterance_token {route_key, event_id, generation}` encoding (string today, same as `tts_*{token}`),
   the template id catalogue and the param names.

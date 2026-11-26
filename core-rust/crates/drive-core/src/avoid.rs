@@ -346,6 +346,25 @@ pub fn is_dict_yes(dict_norm: &str) -> bool {
     DICT_YES.contains(&dict_norm)
 }
 
+/// Dictionary CXL words (`asr_result{text_class: dict, dict_norm}`; canonical list in
+/// `schema/slm/expected_codes.json` `deterministic_prefilter.exact_matches.CXL`, docs 05 §6.2 /
+/// `94ef3b6` / `fffd429`).
+/// `"キャンセル"`, `"取り消し"`, `"取り消して"`, `"戻して"`, `"元に戻して"` always resolve to
+/// CXL (never stop P3 even while P3 is `Speaking`). `"やめて"` resolves to CXL when P3 is not
+/// `Speaking` (while P3 is `Speaking`, `history::DICT_STOP` takes precedence).
+pub const DICT_CXL: &[&str] = &[
+    "キャンセル",
+    "やめて",
+    "取り消し",
+    "取り消して",
+    "戻して",
+    "元に戻して",
+];
+
+pub fn is_dict_cxl(dict_norm: &str) -> bool {
+    DICT_CXL.contains(&dict_norm.trim())
+}
+
 /// Provisional template id of the chip text (Kotlin renders it; TODO(04 §2): not named).
 pub const AVOID_TEMPLATE_ID: &str = "avoid_chip";
 

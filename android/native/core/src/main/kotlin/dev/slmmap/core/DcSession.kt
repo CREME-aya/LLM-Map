@@ -59,7 +59,9 @@ import java.io.Closeable
 //     Also pass empty history_pois when consent is OFF (defense in depth).
 //   * Send history_consent{on: Boolean} via dc_tick (default OFF; persists across routeCommit).
 //     Consent OFF expires Eligible/Pending POIs and emits voice_cmds stop{token} if speaking
-//     (without save_for_later).
+//     (without save_for_later). Send audio_focus_lost / audio_focus_gained via dc_tick:
+//     lost interrupts speaking (save_for_later{interrupted}) and suppresses P3 until gained
+//     (interrupted POIs are never resumed).
 //   * voice_cmds speak carries either (template_id + params) OR content_ref (priority: p3 only).
 //     Echo tts_started / tts_done / tts_stopped with the same token; on stop{token} do NOT wait
 //     for onStop before starting P1.

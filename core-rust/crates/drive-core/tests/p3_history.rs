@@ -3,17 +3,19 @@
 //! Straight eastbound route at 20 m/s (72 km/h) unless customized per test:
 //! 10 km = 1,000,000 cm, 500 s = 500,000 ms (1 ms = 2 cm), `k_lon_q16 = 65536` so
 //! `lon_e7 = origin_lon + x_cm` is exact with zero fixed-point rounding error.
+use contracts::facts::{AvoidOfferEvalRequest, AvoidOfferEvalResult, CandidateFacts};
 use contracts::horizon::{Arrow, Evidence, HorizonStatus, Maneuver, ManeuverId, RouteAnchor};
 use contracts::override_types::{RejectCode, ValidateOverrideRequest, ValidateOverrideResult};
 use contracts::route::{
     HistoryPoi, HistoryVersion, HistoryVersionKind, RouteBundle, RouteCommitRequest,
 };
 use contracts::tick::{
-    Event, EventBody, Fix, SaveForLaterReason, TextClass, ThermalStatus, TickInput, TickOutput,
-    UiCmd, VoiceCmd,
+    DismissReason, Event, EventBody, Fix, PlannerCmd, SaveForLaterReason, SearchOutcome, TextClass,
+    ThermalStatus, TickInput, TickOutput, UiCmd, VoiceCmd,
 };
 use contracts::{ErrorCode, RouteKey};
-use drive_core::history::PoiState;
+use drive_core::avoid::{self, UndoState};
+use drive_core::history::{self, PoiState};
 use drive_core::{Session, SessionConfig};
 use serde_json::{json, Value};
 
@@ -1164,4 +1166,527 @@ fn consent_off_expired_speaking_is_not_bmk_target() {
             code: RejectCode::NoPendingTarget
         }
     );
+}
+
+// ---- helpers for P3 + avoid/CXL dispatch and audio_focus_gained tests --------------------
+
+fn dict_ev(at: u64, norm: &str) -> Event {
+    Event {
+        at_mono_ms: at,
+        body: EventBody::AsrResult {
+            utterance_id: format!("u-{at}"),
+            text_class: TextClass::Dict,
+            dict_norm: Some(norm.into()),
+        },
+    }
+}
+
+fn route_with_avoid_and_poi(history_pois: Vec<HistoryPoi>) -> RouteBundle {
+    let mut b = straight_route(10, history_pois);
+    let rk = b.route_key.clone();
+    // Unprotected right turn at 4 km (shape_idx 4, 400_000 cm; edge 1003 -> 1004).
+    let right = complex_right_maneuver(&rk, 0, 4, 400_000);
+    let arrive = plain_maneuver(&rk, 1, 10, 1_000_000, Arrow::Arrive);
+    b.legs[0].maneuvers = vec![right, arrive];
+    b
+}
+
+fn candidate_facts(
+    id: &str,
+    eta_ms: u64,
+    right_unprotected: u64,
+    include_target_edge_pair: bool,
+) -> CandidateFacts {
+    let junctions = if include_target_edge_pair {
+        json!([{
+            "ref": "j1",
+            "edge_in": "1003",
+            "edge_out": "1004",
+            "kind": "right_unprotected",
+            "evidence": {"kind": "confirmed", "value": "unprotected", "source_ref": "osm:node/1"}
+        }])
+    } else {
+        json!([])
+    };
+    serde_json::from_value(json!({
+        "candidate_id": id,
+        "label": "through_anchor",
+        "plan_request_id": "p-avoid",
+        "graph_version": "jp-2026.11.0",
+        "fingerprint": format!("fp-{id}"),
+        "legal": true,
+        "complete": true,
+        "eta_ms": eta_ms,
+        "length_m": 8_000,
+        "counts": {
+            "right_unprotected": right_unprotected,
+            "right_signal_unknown_protection": 0,
+            "right_signal_unknown": 0,
+            "right_protected": 0,
+            "right_entry": 0,
+            "merges": 0
+        },
+        "narrow_m": {"confirmed": 0, "inferred": 0},
+        "unknown_width_residential_m": 0,
+        "unknown_length_m": 0,
+        "junctions": junctions,
+        "through_anchors": []
+    }))
+    .unwrap()
+}
+
+/// Set up a session with an active `AvoidOffer` on screen AND a P3 POI at 300_000 cm
+/// (vehicle positioned at 240_000 cm: 600 m before POI, 1.6 km = 80 s before the right turn).
+fn session_with_avoid_offer(
+    consent: bool,
+    extra_events: Vec<Event>,
+) -> (Session, RouteKey, String, TickOutput) {
+    let b = route_with_avoid_and_poi(vec![poi("castle", 300_000, 12_000, 5_000)]);
+    let cfg = SessionConfig {
+        avoid_chip_lookahead: true,
+        ..Default::default()
+    };
+    let (mut s, rk) = session_with(cfg, &b);
+    let mut evs = vec![consent_ev(1_000, consent)];
+    evs.extend(extra_events);
+    // At x = 240_000 cm: inside POI corridor [100_000..=250_000], and 80 s before right turn
+    // (<= avoid trigger window 90 s, > deadline 20 s + budget 1.5 s).
+    let out1 = tick(&mut s, 1_000, Some(fix_at(1_000, 240_000)), evs);
+    let req_id = out1
+        .planner_cmds
+        .iter()
+        .find_map(|c| match c {
+            PlannerCmd::Start { req_id, .. } => Some(req_id.clone()),
+            _ => None,
+        })
+        .expect("avoid_chip search should start");
+    let fin = Event {
+        at_mono_ms: 1_200,
+        body: EventBody::SearchFinished {
+            req_id: req_id.clone(),
+            route_key: rk.clone(),
+            graph_version: rk.graph_version.clone(),
+            outcome: SearchOutcome::Ok,
+            facts_ref: Some("alt-1".into()),
+            base_facts_ref: Some("base-1".into()),
+            engine_ms: 200,
+        },
+    };
+    let _ = tick(&mut s, 1_200, Some(fix_at(1_200, 240_400)), vec![fin]);
+    let eval = s.avoid_offer_eval(&AvoidOfferEvalRequest {
+        req_id: req_id.clone(),
+        now_mono_ms: 1_300,
+        alt_facts: candidate_facts("alt", 390_000, 0, false),
+        base_facts: candidate_facts("base", 380_000, 1, true),
+    });
+    let offer_id = match eval {
+        AvoidOfferEvalResult::Offered { avoid_offer } => avoid_offer.offer_id,
+        other => panic!("expected Offered, got {other:?}"),
+    };
+    (s, rk, offer_id, out1)
+}
+
+// 21. 辞書正本（schema/slm/expected_codes.json）と Rust 辞書（DICT_STOP / DICT_CXL）の突き合わせ
+#[test]
+fn dict_stop_and_cxl_match_expected_codes_json() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../schema/slm/expected_codes.json");
+    let doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let prefilter = &doc["deterministic_prefilter"];
+
+    let cxl_expected: Vec<&str> = prefilter["exact_matches"]["CXL"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        avoid::DICT_CXL,
+        cxl_expected.as_slice(),
+        "avoid::DICT_CXL must match schema/slm/expected_codes.json exact_matches.CXL"
+    );
+
+    if let Some(p3_stop) = prefilter
+        .get("context_scoped_matches")
+        .and_then(|m| m.get("P3_STOP"))
+    {
+        let p3_phrases: Vec<&str> = p3_stop["phrases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            history::DICT_STOP,
+            p3_phrases.as_slice(),
+            "history::DICT_STOP must match context_scoped_matches.P3_STOP.phrases"
+        );
+        if let Some(always_cxl) = p3_stop
+            .get("dispatch_rules")
+            .and_then(|r| r.get("always_cxl_phrases"))
+            .and_then(|a| a.as_array())
+        {
+            let expected_always: Vec<&str> =
+                always_cxl.iter().map(|v| v.as_str().unwrap()).collect();
+            let actual_always: Vec<&str> = avoid::DICT_CXL
+                .iter()
+                .copied()
+                .filter(|w| !history::DICT_STOP.contains(w))
+                .collect();
+            assert_eq!(actual_always, expected_always);
+        }
+    }
+
+    assert!(!history::is_dict_stop("キャンセル"));
+    assert!(avoid::is_dict_cxl("キャンセル"));
+    for w in ["やめて", "止めて", "とめて", "ストップ"] {
+        assert!(history::is_dict_stop(w), "{w}");
+    }
+}
+
+// 22. P3 Speaking 中の「やめて」→ P3 停止のみ（同時に回避チップ提案・undo 窓があっても CXL しない）
+#[test]
+fn p3_speaking_yamete_stops_p3_only_without_triggering_cxl() {
+    // Case A: Avoid offer active + P3 Speaking -> "やめて" stops P3 only; offer is NOT dismissed
+    let (mut s, _, offer_id, out1) = session_with_avoid_offer(true, vec![]);
+    let tok = speaks_content(&out1)[0].0.to_owned();
+    assert!(matches!(
+        s.history_poi_state("castle"),
+        Some(PoiState::Speaking { .. })
+    ));
+
+    let out = tick(
+        &mut s,
+        1_500,
+        Some(fix_at(1_500, 241_000)),
+        vec![dict_ev(1_500, "やめて")],
+    );
+    assert_eq!(stops(&out), vec![tok.as_str()]);
+    assert!(saves(&out).is_empty(), "user stop must not save_for_later");
+    assert_eq!(s.history_poi_state("castle"), Some(&PoiState::Expired));
+    assert!(
+        !out.ui_cmds
+            .iter()
+            .any(|c| matches!(c, UiCmd::Dismiss { target_id, .. } if target_id == &offer_id)),
+        "offer must not be dismissed by P3 stop: {:?}",
+        out.ui_cmds
+    );
+
+    // Case B: Avoid 5s undo window (Consented) + P3 Speaking -> "やめて" stops P3 only; undo NOT triggered
+    let (mut s2, _, _, out1b) = session_with_avoid_offer(true, vec![]);
+    let tok2 = speaks_content(&out1b)[0].0.to_owned();
+    let out_yes = tick(
+        &mut s2,
+        1_400,
+        Some(fix_at(1_400, 240_800)),
+        vec![dict_ev(1_400, "はい")],
+    );
+    assert!(out_yes
+        .planner_cmds
+        .iter()
+        .any(|c| matches!(c, PlannerCmd::Commit { .. })));
+    assert!(matches!(s2.undo_state(), UndoState::Consented(_)));
+
+    let out_stop = tick(
+        &mut s2,
+        1_600,
+        Some(fix_at(1_600, 241_200)),
+        vec![dict_ev(1_600, "やめて")],
+    );
+    assert_eq!(stops(&out_stop), vec![tok2.as_str()]);
+    assert!(saves(&out_stop).is_empty());
+    assert_eq!(s2.history_poi_state("castle"), Some(&PoiState::Expired));
+    assert!(
+        !out_stop.planner_cmds.iter().any(|c| matches!(
+            c,
+            PlannerCmd::CancelCommit { .. } | PlannerCmd::Commit { .. }
+        )),
+        "undo must not trigger while P3 Speaking: {:?}",
+        out_stop.planner_cmds
+    );
+    assert!(matches!(s2.undo_state(), UndoState::Consented(_)));
+}
+
+// 23. P3 Speaking 中の「ストップ」「止めて」「とめて」→ P3 停止
+#[test]
+fn p3_speaking_stop_variants_stop_p3() {
+    for word in ["ストップ", "止めて", "とめて"] {
+        let b = straight_route(10, vec![poi("castle", 300_000, 12_000, 5_000)]);
+        let (mut s, _) = session_with(SessionConfig::default(), &b);
+        let out0 = tick(
+            &mut s,
+            1_000,
+            Some(fix_at(1_000, 150_000)),
+            vec![consent_ev(1_000, true)],
+        );
+        let tok = speaks_content(&out0)[0].0.to_owned();
+
+        let out_stop = tick(
+            &mut s,
+            2_000,
+            Some(fix_at(2_000, 152_000)),
+            vec![dict_ev(2_000, word)],
+        );
+        assert_eq!(stops(&out_stop), vec![tok.as_str()], "{word}");
+        assert!(saves(&out_stop).is_empty(), "{word}");
+        assert_eq!(
+            s.history_poi_state("castle"),
+            Some(&PoiState::Expired),
+            "{word}"
+        );
+    }
+}
+
+// 24. P3 Speaking 中の「キャンセル / 取り消し / 戻して」→ CXL として動作し、P3 は止めない
+#[test]
+fn p3_speaking_cancel_runs_cxl_and_keeps_p3_speaking() {
+    // Case A: Avoid offer active + P3 Speaking -> "キャンセル" dismisses offer, P3 stays Speaking
+    for word in ["キャンセル", "取り消し", "戻して"] {
+        let (mut s, _, offer_id, _) = session_with_avoid_offer(true, vec![]);
+        assert!(matches!(
+            s.history_poi_state("castle"),
+            Some(PoiState::Speaking { .. })
+        ));
+
+        let out = tick(
+            &mut s,
+            1_500,
+            Some(fix_at(1_500, 241_000)),
+            vec![dict_ev(1_500, word)],
+        );
+        assert!(stops(&out).is_empty(), "{word} must not stop P3");
+        assert!(saves(&out).is_empty(), "{word} must not save_for_later");
+        assert!(
+            matches!(
+                s.history_poi_state("castle"),
+                Some(PoiState::Speaking { .. })
+            ),
+            "{word} must keep P3 Speaking"
+        );
+        assert!(
+            out.ui_cmds.iter().any(|c| matches!(
+                c,
+                UiCmd::Dismiss { target_id, reason: DismissReason::Cancelled } if target_id == &offer_id
+            )),
+            "{word} must cancel avoid offer: {:?}",
+            out.ui_cmds
+        );
+    }
+
+    // Case B: Avoid 5s undo window (Consented) + P3 Speaking -> "キャンセル" triggers CancelCommit, P3 stays Speaking
+    let (mut s2, _, _, _) = session_with_avoid_offer(true, vec![]);
+    let _ = tick(
+        &mut s2,
+        1_400,
+        Some(fix_at(1_400, 240_800)),
+        vec![dict_ev(1_400, "はい")],
+    );
+    assert!(matches!(s2.undo_state(), UndoState::Consented(_)));
+
+    let out_cxl = tick(
+        &mut s2,
+        1_600,
+        Some(fix_at(1_600, 241_200)),
+        vec![dict_ev(1_600, "キャンセル")],
+    );
+    assert!(stops(&out_cxl).is_empty(), "キャンセル must not stop P3");
+    assert!(matches!(
+        s2.history_poi_state("castle"),
+        Some(PoiState::Speaking { .. })
+    ));
+    assert!(
+        out_cxl
+            .planner_cmds
+            .iter()
+            .any(|c| matches!(c, PlannerCmd::CancelCommit { .. })),
+        "キャンセル must run CXL undo: {:?}",
+        out_cxl.planner_cmds
+    );
+    assert_eq!(*s2.undo_state(), UndoState::None);
+}
+
+// 25. P3 非 Speaking（Idle / Pending）時の「やめて」→ CXL として動作し、Pending の POI は Expired にしない
+#[test]
+fn p3_not_speaking_yamete_runs_cxl_and_does_not_expire_pending() {
+    // Case A: P3 Pending (blocked by thermal=moderate) + avoid offer ->
+    // "ストップ"/"止めて"/"とめて" do NOT expire Pending or trigger CXL;
+    // "やめて" triggers CXL (dismisses offer) and does NOT expire Pending!
+    let (mut s, _, offer_id, _) = session_with_avoid_offer(
+        true,
+        vec![Event {
+            at_mono_ms: 1_000,
+            body: EventBody::Thermal {
+                status: ThermalStatus::Moderate,
+            },
+        }],
+    );
+    assert!(matches!(
+        s.history_poi_state("castle"),
+        Some(PoiState::Pending { .. })
+    ));
+
+    // Non-CXL stop words outside Speaking neither expire Pending nor dismiss offer
+    for word in ["ストップ", "止めて", "とめて"] {
+        let out = tick(
+            &mut s,
+            1_400,
+            Some(fix_at(1_400, 240_800)),
+            vec![dict_ev(1_400, word)],
+        );
+        assert!(
+            matches!(
+                s.history_poi_state("castle"),
+                Some(PoiState::Pending { .. })
+            ),
+            "{word} must not expire Pending POI"
+        );
+        assert!(
+            out.ui_cmds.is_empty(),
+            "{word} outside Speaking must not trigger CXL: {:?}",
+            out.ui_cmds
+        );
+    }
+
+    // "やめて" outside Speaking runs CXL (dismisses offer) and preserves Pending POI
+    let out_cxl = tick(
+        &mut s,
+        1_500,
+        Some(fix_at(1_500, 241_000)),
+        vec![dict_ev(1_500, "やめて")],
+    );
+    assert!(
+        matches!(
+            s.history_poi_state("castle"),
+            Some(PoiState::Pending { .. })
+        ),
+        "やめて while Pending must not expire Pending POI"
+    );
+    assert!(out_cxl.ui_cmds.iter().any(|c| matches!(
+        c,
+        UiCmd::Dismiss { target_id, reason: DismissReason::Cancelled } if target_id == &offer_id
+    )));
+
+    // Case B: P3 Idle (consent OFF) + avoid 5s undo window -> "やめて" triggers CXL undo
+    let (mut s2, _, _, _) = session_with_avoid_offer(false, vec![]);
+    let _ = tick(
+        &mut s2,
+        1_400,
+        Some(fix_at(1_400, 240_800)),
+        vec![dict_ev(1_400, "はい")],
+    );
+    assert!(matches!(s2.undo_state(), UndoState::Consented(_)));
+
+    let out_undo = tick(
+        &mut s2,
+        1_600,
+        Some(fix_at(1_600, 241_200)),
+        vec![dict_ev(1_600, "やめて")],
+    );
+    assert!(out_undo
+        .planner_cmds
+        .iter()
+        .any(|c| matches!(c, PlannerCmd::CancelCommit { .. })));
+    assert_eq!(*s2.undo_state(), UndoState::None);
+}
+
+// 26. audio_focus_lost 中は P3 を始めず、audio_focus_gained で解除（止まった話は再開しない）
+#[test]
+fn audio_focus_lost_blocks_and_gained_releases_without_resuming_interrupted() {
+    // Case A: Pending POI suppressed while audio_focus_lost -> starts Speaking upon audio_focus_gained
+    let b = straight_route(10, vec![poi("castle", 300_000, 12_000, 5_000)]);
+    let (mut s, _) = session_with(SessionConfig::default(), &b);
+    let out_lost = tick(
+        &mut s,
+        1_000,
+        Some(fix_at(1_000, 150_000)),
+        vec![
+            consent_ev(1_000, true),
+            Event {
+                at_mono_ms: 1_000,
+                body: EventBody::AudioFocusLost {},
+            },
+        ],
+    );
+    assert!(out_lost.voice_cmds.is_empty());
+    assert!(matches!(
+        s.history_poi_state("castle"),
+        Some(PoiState::Pending { .. })
+    ));
+
+    // Still suppressed on subsequent tick before gained
+    let out_still = tick(&mut s, 2_000, Some(fix_at(2_000, 152_000)), vec![]);
+    assert!(out_still.voice_cmds.is_empty());
+
+    // audio_focus_gained clears suppression -> Pending POI starts Speaking
+    let out_gained = tick(
+        &mut s,
+        3_000,
+        Some(fix_at(3_000, 154_000)),
+        vec![Event {
+            at_mono_ms: 3_000,
+            body: EventBody::AudioFocusGained {},
+        }],
+    );
+    assert_eq!(speaks_content(&out_gained).len(), 1);
+    assert_eq!(speaks_content(&out_gained)[0].1, "pack:castle:short");
+    assert!(matches!(
+        s.history_poi_state("castle"),
+        Some(PoiState::Speaking { .. })
+    ));
+
+    // Case B: Speaking interrupted by audio_focus_lost -> audio_focus_gained does NOT resume
+    // the interrupted POI, and allows a later POI after the 5-minute interval to speak.
+    let b2 = straight_route(
+        20,
+        vec![
+            poi("castle", 300_000, 12_000, 5_000),
+            poi("shrine", 1_100_000, 12_000, 5_000),
+        ],
+    );
+    let (mut s2, _) = session_with(SessionConfig::default(), &b2);
+    let out_start = tick(
+        &mut s2,
+        10_000,
+        Some(fix_at(10_000, 150_000)),
+        vec![consent_ev(10_000, true)],
+    );
+    let tok1 = speaks_content(&out_start)[0].0.to_owned();
+
+    let out_int = tick(
+        &mut s2,
+        15_000,
+        Some(fix_at(15_000, 160_000)),
+        vec![Event {
+            at_mono_ms: 15_000,
+            body: EventBody::AudioFocusLost {},
+        }],
+    );
+    assert_eq!(stops(&out_int), vec![tok1.as_str()]);
+    assert_eq!(
+        saves(&out_int),
+        vec![("castle", SaveForLaterReason::Interrupted)]
+    );
+    assert_eq!(s2.history_poi_state("castle"), Some(&PoiState::Interrupted));
+
+    // Focus regained: interrupted POI ("castle") is NOT resumed
+    let out_regain = tick(
+        &mut s2,
+        20_000,
+        Some(fix_at(20_000, 170_000)),
+        vec![Event {
+            at_mono_ms: 20_000,
+            body: EventBody::AudioFocusGained {},
+        }],
+    );
+    assert!(out_regain.voice_cmds.is_empty());
+    assert_eq!(s2.history_poi_state("castle"), Some(&PoiState::Interrupted));
+
+    // After 5-minute interval (10_000 + 300_000 = 310_000), next POI ("shrine") speaks
+    let out_next = tick(&mut s2, 310_000, Some(fix_at(310_000, 950_000)), vec![]);
+    assert_eq!(speaks_content(&out_next).len(), 1);
+    assert_eq!(speaks_content(&out_next)[0].1, "pack:shrine:short");
+    assert!(matches!(
+        s2.history_poi_state("shrine"),
+        Some(PoiState::Speaking { .. })
+    ));
 }
