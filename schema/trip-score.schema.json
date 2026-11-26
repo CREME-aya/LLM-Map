@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slm-map.invalid/schema/trip-score.schema.json",
+  "title": "dc_trip_score (TripScoreRequest / TripScoreResult)",
+  "description": "Trip detection score at route confirmation (05 §6.1, 02 §2.1 #8). Integer-only (no floats). Root accepts either TripScoreRequest or TripScoreResult; validate against #/$defs/<Name> for a specific type. Threshold (default 3) and factor thresholds (80 km / 150 km / 60 min / 50%) are provisional.",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/TripScoreRequest"
+    },
+    {
+      "$ref": "#/$defs/TripScoreResult"
+    }
+  ],
+  "$defs": {
+    "DestinationKind": {
+      "description": "Destination category (05 §6.1). The 5 trip categories add +2; `other` adds 0.",
+      "enum": [
+        "tourist_spot",
+        "historic_site",
+        "castle",
+        "roadside_station",
+        "lodging",
+        "other"
+      ]
+    },
+    "HistoryDensity": {
+      "description": "Corridor historical-spot density in the local pack (05 §6.1). `high` adds +1.",
+      "enum": [
+        "low",
+        "normal",
+        "high"
+      ]
+    },
+    "TripScoreConfig": {
+      "description": "Optional provisional scoring thresholds (05 §6.1). Omitted fields take defaults.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "threshold": {
+          "type": "integer",
+          "description": "Minimum total score for show_card=true. Default 3 (provisional)."
+        },
+        "distance_mid_m": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Default 80000 (80 km -> +2)."
+        },
+        "distance_long_m": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Default 150000 (150 km -> +3)."
+        },
+        "eta_threshold_s": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Default 3600 (60 min -> +2; provisional single value within 60-75 min)."
+        },
+        "expressway_threshold_permille": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "description": "Default 500 (50% -> +1)."
+        }
+      }
+    },
+    "TripScoreRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "length_m",
+        "eta_s",
+        "expressway_ratio_permille",
+        "destination_kind",
+        "outside_daily_area",
+        "history_density",
+        "recently_declined"
+      ],
+      "properties": {
+        "length_m": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total route length in meters."
+        },
+        "eta_s": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Estimated travel duration in seconds."
+        },
+        "expressway_ratio_permille": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "description": "Expressway share of route length in permille (0..=1000; 500 = 50%)."
+        },
+        "destination_kind": {
+          "$ref": "#/$defs/DestinationKind"
+        },
+        "outside_daily_area": {
+          "type": "boolean",
+          "description": "True when destination/route is outside the user's daily driving area."
+        },
+        "history_density": {
+          "$ref": "#/$defs/HistoryDensity"
+        },
+        "recently_declined": {
+          "type": "boolean",
+          "description": "True when the user recently declined trip mode for a similar trip (-3)."
+        },
+        "is_in_drive_reroute": {
+          "type": "boolean",
+          "description": "True during an in-drive reroute; C01 card is suppressed (show_card=false). Defaults to false."
+        },
+        "config": {
+          "$ref": "#/$defs/TripScoreConfig"
+        }
+      }
+    },
+    "TripScoreBreakdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "distance",
+        "eta",
+        "expressway",
+        "destination",
+        "outside_daily_area",
+        "history_density",
+        "recently_declined"
+      ],
+      "properties": {
+        "distance": {
+          "type": "integer"
+        },
+        "eta": {
+          "type": "integer"
+        },
+        "expressway": {
+          "type": "integer"
+        },
+        "destination": {
+          "type": "integer"
+        },
+        "outside_daily_area": {
+          "type": "integer"
+        },
+        "history_density": {
+          "type": "integer"
+        },
+        "recently_declined": {
+          "type": "integer"
+        }
+      }
+    },
+    "TripScoreResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "score",
+        "threshold",
+        "show_card",
+        "breakdown"
+      ],
+      "properties": {
+        "score": {
+          "type": "integer"
+        },
+        "threshold": {
+          "type": "integer"
+        },
+        "show_card": {
+          "type": "boolean"
+        },
+        "breakdown": {
+          "$ref": "#/$defs/TripScoreBreakdown"
+        }
+      }
+    }
+  }
+}

@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const BASE: &str = "https://slm-map.invalid/schema/";
-const SCHEMAS: [&str; 7] = [
+const SCHEMAS: [&str; 8] = [
     "common",
     "trip-plan-snapshot",
     "candidate-facts",
@@ -17,6 +17,7 @@ const SCHEMAS: [&str; 7] = [
     "personal-routing-override",
     "tick",
     "route-bundle",
+    "trip-score",
 ];
 
 fn schema_dir() -> PathBuf {
@@ -1149,4 +1150,114 @@ fn abi_error_code_and_l3_reject_code_for_driving_are_distinct() {
         rejected,
         serde_json::json!({"result": "rejected", "code": "FORBIDDEN_WHILE_DRIVING"})
     );
+}
+
+/// `contracts::trip_score` (`TripScoreRequest` / `TripScoreResult`) agrees with
+/// `schema/trip-score.schema.json` on all valid/invalid fixtures and enum sets.
+#[test]
+fn rust_mirror_agrees_on_trip_score() {
+    use contracts::trip_score::{
+        DestinationKind, HistoryDensity, TripScoreRequest, TripScoreResult,
+    };
+
+    let req_schema = compile_doc(
+        "TripScoreRequest",
+        &serde_json::json!({ "$ref": format!("{BASE}trip-score.schema.json#/$defs/TripScoreRequest") }),
+    );
+    let res_schema = compile_doc(
+        "TripScoreResult",
+        &serde_json::json!({ "$ref": format!("{BASE}trip-score.schema.json#/$defs/TripScoreResult") }),
+    );
+
+    let mut seen = 0;
+    for kind in ["valid", "invalid"] {
+        for (schema, path) in fixtures(kind) {
+            if schema != "trip-score" {
+                continue;
+            }
+            seen += 1;
+            let f = path.file_name().unwrap().to_string_lossy().to_string();
+            let v = load(&path);
+            let is_input = f.starts_with("trip-score.input.");
+            assert!(is_input || f.starts_with("trip-score.output."), "{f}");
+            let c = if is_input { &req_schema } else { &res_schema };
+            let serde_back: Result<Value, String> = if is_input {
+                serde_json::from_value::<TripScoreRequest>(v.clone())
+                    .map(|t| serde_json::to_value(t).unwrap())
+                    .map_err(|e| e.to_string())
+            } else {
+                serde_json::from_value::<TripScoreResult>(v.clone())
+                    .map(|t| serde_json::to_value(t).unwrap())
+                    .map_err(|e| e.to_string())
+            };
+            if kind == "valid" {
+                assert_eq!(errors(c, &v), Vec::<String>::new(), "{f}");
+                let back = serde_back.unwrap_or_else(|e| panic!("serde {f}: {e}"));
+                assert_eq!(errors(c, &back), Vec::<String>::new(), "round trip {f}");
+            } else {
+                assert!(!c.is_valid(&v), "schema should reject {f}");
+                assert!(serde_back.is_err(), "serde should reject {f}");
+            }
+        }
+    }
+    assert!(seen >= 7, "trip-score fixtures found: {seen}");
+
+    // Enum sets match schema
+    let doc = load(&schema_dir().join("trip-score.schema.json"));
+    let schema_enum = |def: &str| -> Vec<String> {
+        let mut v: Vec<String> = doc["$defs"][def]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let mut dests: Vec<String> = [
+        DestinationKind::TouristSpot,
+        DestinationKind::HistoricSite,
+        DestinationKind::Castle,
+        DestinationKind::RoadsideStation,
+        DestinationKind::Lodging,
+        DestinationKind::Other,
+    ]
+    .iter()
+    .map(|x| {
+        serde_json::to_value(x)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    })
+    .collect();
+    dests.sort();
+    assert_eq!(schema_enum("DestinationKind"), dests);
+
+    let mut densities: Vec<String> = [
+        HistoryDensity::Low,
+        HistoryDensity::Normal,
+        HistoryDensity::High,
+    ]
+    .iter()
+    .map(|x| {
+        serde_json::to_value(x)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    })
+    .collect();
+    densities.sort();
+    assert_eq!(schema_enum("HistoryDensity"), densities);
+
+    // Config permille > 1000 is rejected by both schema and serde
+    let bad_cfg = serde_json::json!({
+        "length_m": 0, "eta_s": 0, "expressway_ratio_permille": 0,
+        "destination_kind": "other", "outside_daily_area": false,
+        "history_density": "normal", "recently_declined": false,
+        "config": {"expressway_threshold_permille": 1001}
+    });
+    assert!(!req_schema.is_valid(&bad_cfg));
+    assert!(serde_json::from_value::<TripScoreRequest>(bad_cfg).is_err());
 }

@@ -112,7 +112,6 @@ fn unimplemented_functions_are_explicit() {
     unsafe {
         for v in [
             take(dc_rank(din(b"{}"))),
-            take(dc_trip_score(din(b"{}"))),
             take(dc_exchange_validate(din(b"{}"))),
         ] {
             assert_eq!(v["error"]["code"], "E_UNIMPLEMENTED");
@@ -713,5 +712,63 @@ fn p3_history_and_bmk_through_c_abi() {
         );
 
         dc_session_free(s);
+    }
+}
+
+/// `dc_trip_score` through the C ABI (05 §6.1, 02 §2.1 #8): stateless integer scoring,
+/// threshold check, in-drive reroute suppression, and E_SCHEMA on invalid inputs.
+#[test]
+fn trip_score_through_c_abi() {
+    unsafe {
+        // 80 km (+2) + expressway 500 permille (+1) = 3 -> show_card=true
+        let req = serde_json::json!({
+            "length_m": 80_000,
+            "eta_s": 2_400,
+            "expressway_ratio_permille": 500,
+            "destination_kind": "other",
+            "outside_daily_area": false,
+            "history_density": "normal",
+            "recently_declined": false
+        });
+        let v = take(dc_trip_score(din(&serde_json::to_vec(&req).unwrap())));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["data"]["score"], 3);
+        assert_eq!(v["data"]["threshold"], 3);
+        assert_eq!(v["data"]["show_card"], true);
+        assert_eq!(v["data"]["breakdown"]["distance"], 2);
+        assert_eq!(v["data"]["breakdown"]["expressway"], 1);
+
+        // Same route during in-drive reroute -> score 3, show_card=false
+        let mut reroute = req.clone();
+        reroute["is_in_drive_reroute"] = serde_json::json!(true);
+        let v = take(dc_trip_score(din(&serde_json::to_vec(&reroute).unwrap())));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["data"]["score"], 3);
+        assert_eq!(v["data"]["show_card"], false);
+
+        // Custom config threshold -> score 3 < 4 => show_card=false
+        let mut custom = req.clone();
+        custom["config"] = serde_json::json!({"threshold": 4});
+        let v = take(dc_trip_score(din(&serde_json::to_vec(&custom).unwrap())));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["data"]["threshold"], 4);
+        assert_eq!(v["data"]["show_card"], false);
+
+        // Invalid inputs -> E_SCHEMA
+        for bad in [
+            &b"{}"[..],
+            b"{",
+            br#"{"length_m":80000,"eta_s":3600,"expressway_ratio_permille":1001,"destination_kind":"other","outside_daily_area":false,"history_density":"normal","recently_declined":false}"#,
+            br#"{"length_m":80000.5,"eta_s":3600,"expressway_ratio_permille":500,"destination_kind":"other","outside_daily_area":false,"history_density":"normal","recently_declined":false}"#,
+            br#"{"length_m":80000,"eta_s":3600,"expressway_ratio_permille":500,"destination_kind":"other","outside_daily_area":false,"history_density":"normal","recently_declined":false,"extra":1}"#,
+        ] {
+            let v = take(dc_trip_score(din(bad)));
+            assert_eq!(
+                v["error"]["code"],
+                "E_SCHEMA",
+                "{} -> {v}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 }

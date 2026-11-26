@@ -36,6 +36,7 @@ object DcNative {
     @JvmStatic external fun planCandidates(handle: Long, input: ByteArray): ByteArray?
 
     @JvmStatic external fun rank(input: ByteArray): ByteArray?
+    /** dc_trip_score(trip_summary_json): stateless trip-detection score at route confirmation (05 §6.1). */
     @JvmStatic external fun tripScore(input: ByteArray): ByteArray?
     @JvmStatic external fun exchangeValidate(input: ByteArray): ByteArray?
 

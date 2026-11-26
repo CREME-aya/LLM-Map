@@ -11,6 +11,7 @@ The contract shared by Web (Zod) and Rust (serde) (ADR-0002 §4). All files use 
 | `personal-routing-override.schema.json` | Expanded form of the 1-line `OVR` code | `Applied.override` from `dc_validate_override` |
 | `route-bundle.schema.json` | `RouteBundle` (route body: legs → chunks with `origin_e7` + Q16 factors + integer cm points / `seg_along_cm` / `bearing_cdeg`, edges with `cum_time_ms`, `Maneuver` via `$ref`) and `$defs/RouteCommitRequest` `{req_id, expected_route_key \| null, bundle}` (02 §2.1 #9, 04 §3.1; fixed-point contract in the description, provisional) | `dc_route_commit` in |
 | `tick.schema.json` | `dc_tick` v2: `TickInput` / `Fix` / `Event` (all v2 kinds) / `TickOutput` / `PlannerCmd` / `UiCmd` / `LogEvent` (root = TickInput or TickOutput; specific types under `$defs`) | `dc_tick` in / out |
+| `trip-score.schema.json` | `dc_trip_score`: `TripScoreRequest` / `TripScoreResult` (05 §6.1, 02 §2.1 #8; integer-only, root = Request or Result; specific types under `$defs`) | `dc_trip_score` in / out |
 | `slm/override.gbnf` | Canonical GBNF grammar for the driving-time 1-line L3 command code (03 §4.1) | `:inference` (`llama.cpp`), `drive-core` parser conformance, Gate 4 harness |
 | `slm/expected_codes.json` | Canonical specification of 1-line command codes, deterministic phrase dictionary, OVR canonical order, and Gate 4 scoring policy (03 §4.1 / 07 §2.3) | Gate 4 harness (`pipeline/harness/gate4/`), Rust dict prefilter |
 

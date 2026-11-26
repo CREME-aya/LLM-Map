@@ -6,6 +6,7 @@ use contracts::override_types::ValidateOverrideRequest;
 use contracts::plan::PlanCandidatesRequest;
 use contracts::route::RouteCommitRequest;
 use contracts::tick::TickInput;
+use contracts::trip_score::TripScoreRequest;
 use contracts::{envelope_err, envelope_ok, ErrorCode, RouteKey};
 use drive_core::{CoreError, Session};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -152,6 +153,15 @@ pub fn avoid_offer_eval(s: &mut Session, input: &[u8]) -> Vec<u8> {
     match serde_json::from_slice::<AvoidOfferEvalRequest>(input) {
         Ok(r) => envelope_ok(&s.avoid_offer_eval(&r)),
         Err(e) => envelope_err(ErrorCode::Schema, &format!("avoid_offer_eval: {e}")),
+    }
+}
+
+/// `dc_trip_score(trip_summary_json)` → `{score, threshold, show_card, breakdown}`
+/// (05 §6.1, 02 §2.1 #8). Stateless; integer-only; malformed input → `E_SCHEMA`.
+pub fn trip_score(input: &[u8]) -> Vec<u8> {
+    match serde_json::from_slice::<TripScoreRequest>(input) {
+        Ok(r) => envelope_ok(&drive_core::trip_score::score(&r)),
+        Err(e) => envelope_err(ErrorCode::Schema, &format!("trip_score: {e}")),
     }
 }
 

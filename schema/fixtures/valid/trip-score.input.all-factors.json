@@ -1,0 +1,1 @@
+{"length_m": 150000, "eta_s": 5400, "expressway_ratio_permille": 650, "destination_kind": "castle", "outside_daily_area": true, "history_density": "high", "recently_declined": false, "is_in_drive_reroute": false, "config": {"threshold": 3, "distance_mid_m": 80000, "distance_long_m": 150000, "eta_threshold_s": 3600, "expressway_threshold_permille": 500}}

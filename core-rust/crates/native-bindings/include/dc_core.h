@@ -56,7 +56,16 @@ typedef struct dc_session dc_session;
           *                                       05 §6.2; emits save_for_later{poi_id, bmk} on next dc_tick;
           *                                       shape provisional; else REJECTED NO_PENDING_TARGET)
           * (skeleton: SYNTAX / NO_PENDING_TARGET / UNKNOWN_REF / CXL undo / BMK; else E_UNIMPLEMENTED) */
-/* 8  */ dc_out   dc_trip_score(dc_in trip_summary_json);                      /* TODO: E_UNIMPLEMENTED */
+/* 8  */ dc_out   dc_trip_score(dc_in trip_summary_json);
+         /* in : {length_m, eta_s, expressway_ratio_permille (0..=1000),
+          *       destination_kind: tourist_spot|historic_site|castle|roadside_station|lodging|other,
+          *       outside_daily_area: bool, history_density: low|normal|high,
+          *       recently_declined: bool, is_in_drive_reroute?: bool (default false),
+          *       config?: {threshold?, distance_mid_m?, distance_long_m?, eta_threshold_s?,
+          *                 expressway_threshold_permille?}} (schema/trip-score.schema.json; 05 §6.1)
+          * out: {score, threshold, show_card, breakdown{distance, eta, expressway, destination,
+          *       outside_daily_area, history_density, recently_declined}}
+          *      show_card = !is_in_drive_reroute && score >= threshold (default 3, provisional). */
 /* 9  */ dc_out   dc_route_commit(dc_session* s, dc_in route_bundle_json);     /* route body only here */
          /* in : {req_id: string, expected_route_key: RouteKey|null, bundle: RouteBundle}
           *      (schema/route-bundle.schema.json; 02 §2.1 #9)

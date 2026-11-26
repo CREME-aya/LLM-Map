@@ -38,7 +38,8 @@ int main(void) {
         "\"distance_class\":\"short\"", "plan_candidates");
     fails += expect(dc_plan_candidates(NULL, in_str("{}")), "E_INVALID_HANDLE", "plan_candidates(NULL)");
     fails += expect(dc_rank(in_str("{}")), "E_UNIMPLEMENTED", "rank");
-    fails += expect(dc_trip_score(in_str("{}")), "E_UNIMPLEMENTED", "trip_score");
+    fails += expect(dc_trip_score(in_str("{}")), "E_SCHEMA", "trip_score(empty)");
+    fails += expect(dc_trip_score(in_str("{\"length_m\":150000,\"eta_s\":3600,\"expressway_ratio_permille\":500,\"destination_kind\":\"castle\",\"outside_daily_area\":true,\"history_density\":\"high\",\"recently_declined\":false}")), "\"show_card\":true", "trip_score");
     fails += expect(dc_exchange_validate(in_str("{}")), "E_UNIMPLEMENTED", "exchange_validate");
     fails += expect(dc_tick(NULL, in_str("{}")), "E_INVALID_HANDLE", "tick(NULL)");
     dc_session_free(s);
