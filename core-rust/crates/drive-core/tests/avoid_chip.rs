@@ -12,7 +12,7 @@ use contracts::tick::{
     DismissReason, Fix, PlannerCmd, SearchPriority, TickInput, TickOutput, UiCmd,
 };
 use contracts::RouteKey;
-use drive_core::avoid::AvoidState;
+use drive_core::avoid::{AvoidState, AvoidTargetKind};
 use drive_core::{Session, SessionConfig};
 use serde_json::{json, Value};
 
@@ -517,7 +517,8 @@ fn alternative_must_avoid_the_target_and_not_add_hazards() {
         ),
         None
     );
-    // (b) narrow_m (confirmed + inferred) not longer: equal is fine, longer is declined
+    // (b) narrow_m (confirmed + inferred) not longer: equal is fine, longer is declined;
+    // for a right-turn target, shortening narrow_m alone without reducing right turns fails.
     assert_eq!(
         run(
             alt(&|a| a.narrow_m.inferred = 40),
@@ -532,6 +533,16 @@ fn alternative_must_avoid_the_target_and_not_add_hazards() {
         ),
         Some(AvoidDeclineReason::NotFewerHazards)
     );
+    assert_eq!(
+        run(
+            alt(&|a| {
+                a.counts.right_unprotected = 1;
+                a.narrow_m.confirmed = 0;
+            }),
+            b(&|x| x.narrow_m.confirmed = 100)
+        ),
+        Some(AvoidDeclineReason::NotFewerHazards)
+    );
     // base_facts of another graph version
     assert_eq!(
         run(alt(&|_| {}), b(&|x| x.graph_version = "other".into())),
@@ -541,6 +552,153 @@ fn alternative_must_avoid_the_target_and_not_add_hazards() {
     assert_eq!(
         run(alt(&|a| a.eta_ms = base + 180_001), b(&|_| {})),
         Some(AvoidDeclineReason::OverDetourCap)
+    );
+}
+
+/// 04 §4.3 (b) (fcacfb1): when the avoid target is `narrow` only, the alternative must have
+/// strictly shorter `narrow_m` than `base_facts` and right-turn target count <= `base_facts`.
+#[test]
+fn narrow_target_b_requires_shorter_narrow_and_right_turns_not_more() {
+    let mut narrow_bundle = main_line();
+    // Make maneuver 0 (left at 1.5 km) enter a narrow road so it is the first (and narrow-only) target.
+    narrow_bundle.legs[0].maneuvers[0].departure_width_mm =
+        serde_json::from_value(json!({"kind": "confirmed", "value": 3_000, "source_ref": "t"}))
+            .unwrap();
+
+    let ready = || {
+        let mut s = session_with(&narrow_bundle, config());
+        let o = tick(
+            &mut s,
+            1_000,
+            Some(fix_xy(&narrow_bundle, 1_000, 10_000, 0)),
+            vec![],
+        );
+        assert_eq!(starts(&o, SearchPriority::AvoidChip), vec!["r1".to_owned()]);
+        let k = key(&s);
+        tick(&mut s, 1_500, None, vec![finished(1_400, "r1", &k, "ok")]);
+        let t = s.avoid_state().target().unwrap();
+        assert_eq!(t.maneuver_id.ordinal, 0);
+        assert_eq!(t.kind, AvoidTargetKind::Narrow);
+        let base = t.base_eta_ms;
+        (s, k.graph_version, base)
+    };
+    let run = |alt: CandidateFacts, base_f: CandidateFacts| {
+        let (mut s, _, _) = ready();
+        let r = s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: alt,
+            base_facts: base_f,
+        });
+        match r {
+            AvoidOfferEvalResult::Offered { .. } => {
+                assert!(s.avoid_state().offer().is_some());
+                None
+            }
+            AvoidOfferEvalResult::Declined { reason } => {
+                assert_eq!(*s.avoid_state(), AvoidState::Idle);
+                Some(reason)
+            }
+        }
+    };
+    let (_, gv, base) = ready();
+    let mk = |eta: u64, f: &dyn Fn(&mut CandidateFacts)| {
+        let mut x = facts(&gv, eta);
+        f(&mut x);
+        x
+    };
+
+    // Shorter narrow_m with 0 == 0 right turns → offered!
+    assert_eq!(
+        run(
+            mk(base + 30_000, &|a| a.narrow_m.confirmed = 0),
+            mk(base, &|b| b.narrow_m.confirmed = 100),
+        ),
+        None
+    );
+    // Shorter narrow_m (confirmed + inferred = 99 < 100) with equal right turns (1 == 1) → offered!
+    assert_eq!(
+        run(
+            mk(base + 30_000, &|a| {
+                a.counts.right_signal_unknown = 1;
+                a.narrow_m.confirmed = 40;
+                a.narrow_m.inferred = 59;
+            }),
+            mk(base, &|b| {
+                b.counts.right_unprotected = 1;
+                b.narrow_m.confirmed = 100;
+            }),
+        ),
+        None
+    );
+    // Equal narrow_m (100 == 100) even if right turns dropped (0 < 1) → declined (not_fewer_hazards)
+    assert_eq!(
+        run(
+            mk(base + 30_000, &|a| {
+                a.narrow_m.confirmed = 50;
+                a.narrow_m.inferred = 50;
+            }),
+            mk(base, &|b| {
+                b.counts.right_unprotected = 1;
+                b.narrow_m.confirmed = 100;
+            }),
+        ),
+        Some(AvoidDeclineReason::NotFewerHazards)
+    );
+    // Shorter narrow_m (0 < 100) but right-turn targets increased (1 > 0) → declined
+    assert_eq!(
+        run(
+            mk(base + 30_000, &|a| {
+                a.counts.right_signal_unknown_protection = 1;
+                a.narrow_m.confirmed = 0;
+            }),
+            mk(base, &|b| b.narrow_m.confirmed = 100),
+        ),
+        Some(AvoidDeclineReason::NotFewerHazards)
+    );
+}
+
+/// A maneuver that is both a right-turn avoid target and `narrow` requires strict improvement
+/// in both categories.
+#[test]
+fn right_turn_into_narrow_requires_improvement_in_both() {
+    let mut b = main_line();
+    // Maneuver 1 (right at 2.5 km) is already right_signal_unknown; also make it narrow.
+    b.legs[0].maneuvers[1].departure_width_mm =
+        serde_json::from_value(json!({"kind": "confirmed", "value": 3_000, "source_ref": "t"}))
+            .unwrap();
+    let run = |alt_right: u64, alt_narrow: u64| {
+        let mut s = session_with(&b, config());
+        tick(&mut s, 1_000, Some(fix_xy(&b, 1_000, 10_000, 0)), vec![]);
+        let k = key(&s);
+        tick(&mut s, 1_500, None, vec![finished(1_400, "r1", &k, "ok")]);
+        let t = s.avoid_state().target().unwrap();
+        assert_eq!(t.kind, AvoidTargetKind::RightTurnAndNarrow);
+        let base_eta = t.base_eta_ms;
+        let mut alt = facts(&k.graph_version, base_eta + 30_000);
+        alt.counts.right_unprotected = alt_right;
+        alt.narrow_m.confirmed = alt_narrow;
+        let mut base = base_facts(&k.graph_version, base_eta);
+        base.narrow_m.confirmed = 100;
+        s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: alt,
+            base_facts: base,
+        })
+    };
+    assert!(matches!(run(0, 99), AvoidOfferEvalResult::Offered { .. }));
+    assert_eq!(
+        run(0, 100),
+        AvoidOfferEvalResult::Declined {
+            reason: AvoidDeclineReason::NotFewerHazards
+        }
+    );
+    assert_eq!(
+        run(1, 0),
+        AvoidOfferEvalResult::Declined {
+            reason: AvoidDeclineReason::NotFewerHazards
+        }
     );
 }
 

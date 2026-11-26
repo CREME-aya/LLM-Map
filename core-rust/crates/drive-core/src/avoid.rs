@@ -139,12 +139,44 @@ impl Default for AvoidConfig {
     }
 }
 
+/// Hazard kind(s) of an avoid-chip target (04 §2.2 / §4.3 (b)): right-turn target
+/// (`right_unprotected` / `right_signal_unknown_protection` / `right_signal_unknown`),
+/// `narrow`, or both (e.g. an unprotected right turn into a narrow road).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvoidTargetKind {
+    RightTurn,
+    Narrow,
+    RightTurnAndNarrow,
+}
+
+/// Avoid-chip target kind of `m`, or `None` if `m` is not an avoid target (04 §2.2).
+pub fn target_kind(m: &Maneuver) -> Option<AvoidTargetKind> {
+    let classes = classify(m);
+    let right = classes.iter().any(|c| {
+        matches!(
+            c,
+            JunctionClass::RightUnprotected
+                | JunctionClass::RightSignalUnknownProtection
+                | JunctionClass::RightSignalUnknown
+        )
+    });
+    let narrow = classes.contains(&JunctionClass::Narrow);
+    match (right, narrow) {
+        (true, true) => Some(AvoidTargetKind::RightTurnAndNarrow),
+        (true, false) => Some(AvoidTargetKind::RightTurn),
+        (false, true) => Some(AvoidTargetKind::Narrow),
+        (false, false) => None,
+    }
+}
+
 /// What a chip is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvoidTarget {
     pub maneuver_id: ManeuverId,
     /// The current route when the search started (the `commit` key).
     pub route_key: RouteKey,
+    /// Hazard kind(s) of the target maneuver (used by 04 §4.3 (b)).
+    pub kind: AvoidTargetKind,
     pub deadline_mono_ms: u64,
     /// Remaining ETA on the current route when the search started (`base_eta`, 03 §3.2).
     pub base_eta_ms: u64,
@@ -334,7 +366,13 @@ pub fn narrow_total_m(f: &CandidateFacts) -> u64 {
 /// 04 §4.3 item 2: is the alternative really better? (a) the target's `(edge_in, edge_out)`
 /// is not among `alt.junctions` (unknown pair → cannot be confirmed); (b) against
 /// `base` (the current route from the search start, also built by C++: same yardstick),
-/// fewer avoid targets and `narrow_m` not longer.
+/// strictly improved in the target's own hazard category and not worse in the other:
+/// - right-turn target (`right_unprotected` / `right_signal_unknown_protection` /
+///   `right_signal_unknown`): `target_count(alt) < target_count(base)` and
+///   `narrow_total_m(alt) <= narrow_total_m(base)`
+/// - `narrow` target: `narrow_total_m(alt) < narrow_total_m(base)` and
+///   `target_count(alt) <= target_count(base)`
+/// - both (e.g. unprotected right turn into a narrow road): strict improvement in both.
 pub fn check_alternative(
     target: &AvoidTarget,
     alt: &CandidateFacts,
@@ -350,7 +388,14 @@ pub fn check_alternative(
     {
         return Err(AvoidDeclineReason::TargetNotAvoided);
     }
-    if target_count(alt) >= target_count(base) || narrow_total_m(alt) > narrow_total_m(base) {
+    let (alt_right, base_right) = (target_count(alt), target_count(base));
+    let (alt_narrow, base_narrow) = (narrow_total_m(alt), narrow_total_m(base));
+    let improved = match target.kind {
+        AvoidTargetKind::RightTurn => alt_right < base_right && alt_narrow <= base_narrow,
+        AvoidTargetKind::Narrow => alt_narrow < base_narrow && alt_right <= base_right,
+        AvoidTargetKind::RightTurnAndNarrow => alt_right < base_right && alt_narrow < base_narrow,
+    };
+    if !improved {
         return Err(AvoidDeclineReason::NotFewerHazards);
     }
     Ok(())
@@ -423,6 +468,7 @@ mod tests {
                 ordinal: 0,
             },
             route_key: key,
+            kind: AvoidTargetKind::RightTurn,
             deadline_mono_ms: 0,
             base_eta_ms: 0,
             avoided: Avoided {
@@ -438,6 +484,98 @@ mod tests {
         );
         t.edge_pair = Some((1, 2));
         assert_eq!(check_alternative(&t, &alt, &base), Ok(()));
+    }
+
+    #[test]
+    fn check_alternative_b_depends_on_target_kind() {
+        let base_template: CandidateFacts = serde_json::from_str(include_str!(
+            "../../../../schema/fixtures/valid/candidate-facts.min.json"
+        ))
+        .unwrap();
+        let make = |right: u64, narrow_confirmed: u64, narrow_inferred: u64| {
+            let mut f = base_template.clone();
+            f.junctions.clear();
+            f.counts.right_unprotected = right;
+            f.counts.right_signal_unknown_protection = 0;
+            f.counts.right_signal_unknown = 0;
+            f.narrow_m.confirmed = narrow_confirmed;
+            f.narrow_m.inferred = narrow_inferred;
+            f
+        };
+        let key = RouteKey {
+            trip_id: "t".into(),
+            trip_revision: contracts::U64Str(1),
+            route_revision: contracts::U64Str(1),
+            graph_version: "g".into(),
+        };
+        let target = |kind| AvoidTarget {
+            maneuver_id: ManeuverId {
+                route_key: key.clone(),
+                leg_index: 0,
+                ordinal: 0,
+            },
+            route_key: key.clone(),
+            kind,
+            deadline_mono_ms: 0,
+            base_eta_ms: 0,
+            avoided: Avoided {
+                unprotected_right: u8::from(kind != AvoidTargetKind::Narrow),
+                narrow_m: 0,
+            },
+            start_progress_cm: 0,
+            edge_pair: Some((1, 2)),
+        };
+
+        // Narrow target: shorter narrow_m with equal right turns passes; equal narrow_m with
+        // fewer right turns fails; shorter narrow_m with more right turns fails.
+        let narrow_t = target(AvoidTargetKind::Narrow);
+        assert_eq!(
+            check_alternative(&narrow_t, &make(0, 40, 0), &make(0, 50, 0)),
+            Ok(())
+        );
+        assert_eq!(
+            check_alternative(&narrow_t, &make(1, 20, 29), &make(1, 50, 0)),
+            Ok(())
+        );
+        assert_eq!(
+            check_alternative(&narrow_t, &make(0, 50, 0), &make(1, 50, 0)),
+            Err(AvoidDeclineReason::NotFewerHazards)
+        );
+        assert_eq!(
+            check_alternative(&narrow_t, &make(1, 0, 0), &make(0, 50, 0)),
+            Err(AvoidDeclineReason::NotFewerHazards)
+        );
+
+        // Right-turn target: fewer right turns with equal narrow_m passes; equal right turns
+        // with shorter narrow_m fails; fewer right turns with longer narrow_m fails.
+        let right_t = target(AvoidTargetKind::RightTurn);
+        assert_eq!(
+            check_alternative(&right_t, &make(0, 50, 0), &make(1, 50, 0)),
+            Ok(())
+        );
+        assert_eq!(
+            check_alternative(&right_t, &make(1, 0, 0), &make(1, 50, 0)),
+            Err(AvoidDeclineReason::NotFewerHazards)
+        );
+        assert_eq!(
+            check_alternative(&right_t, &make(0, 51, 0), &make(1, 50, 0)),
+            Err(AvoidDeclineReason::NotFewerHazards)
+        );
+
+        // Both right-turn and narrow: both must strictly improve.
+        let both_t = target(AvoidTargetKind::RightTurnAndNarrow);
+        assert_eq!(
+            check_alternative(&both_t, &make(0, 40, 0), &make(1, 50, 0)),
+            Ok(())
+        );
+        assert_eq!(
+            check_alternative(&both_t, &make(0, 50, 0), &make(1, 50, 0)),
+            Err(AvoidDeclineReason::NotFewerHazards)
+        );
+        assert_eq!(
+            check_alternative(&both_t, &make(1, 40, 0), &make(1, 50, 0)),
+            Err(AvoidDeclineReason::NotFewerHazards)
+        );
     }
 
     #[test]

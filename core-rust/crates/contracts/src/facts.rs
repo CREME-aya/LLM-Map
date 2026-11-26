@@ -120,7 +120,7 @@ pub enum AvoidDeclineReason {
     TargetNotAvoided,
     /// 04 §4.3 (a) cannot be checked: the target's edge pair is unknown on the current route.
     TargetEdgesUnknown,
-    /// 04 §4.3 (b): against `base_facts`, the alternative does not have fewer avoid targets,
-    /// or its `narrow_m` is longer.
+    /// 04 §4.3 (b): against `base_facts`, the alternative does not strictly improve in the
+    /// target's own hazard category (right-turn targets vs `narrow_m`) or worsens the other.
     NotFewerHazards,
 }
