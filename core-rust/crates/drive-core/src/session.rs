@@ -518,6 +518,8 @@ impl Session {
         let mut fx = Effects::default();
         self.planner
             .on_route_changed(now, &loaded.route_key, &mut fx);
+        self.pending_planner.extend(fx.planner_cmds);
+        self.pending_log.extend(fx.log);
         self.planner.invalidate_route_eta();
         self.current_route_key = Some(loaded.route_key.clone());
         self.route = Some(loaded);
@@ -794,6 +796,8 @@ impl Session {
                     base_facts_ref,
                     ..
                 } => {
+                    self.pending_planner
+                        .retain(|c| !matches!(c, PlannerCmd::Cancel { req_id: r } if r == &req_id));
                     self.planner.on_search_finished(
                         at,
                         &req_id,
@@ -1011,19 +1015,25 @@ impl Session {
         }
     }
 
-    /// End of a tick: removes a chip past its deadline or off the route, then looks for a
-    /// new avoid target (see `crate::avoid`).
+    /// End of a tick: removes a chip past its deadline or off the route (cancelling any
+    /// running `avoid_chip` search; it keeps the slot until `search_finished`), then looks
+    /// for a new avoid target (see `crate::avoid`).
     fn avoid_step(&mut self, now: u64, fx: &mut Effects, log: &mut Vec<LogEvent>) {
         let status = self.horizon_status(now);
+        let left_route = matches!(
+            status,
+            Some(HorizonStatus::OffRoute | HorizonStatus::Rerouting | HorizonStatus::Finished)
+        );
+        if left_route {
+            self.planner.cancel_avoid_search(now, fx);
+        }
         if let Some(t) = self.avoid.target() {
             let expired = now >= t.deadline_mono_ms;
-            let off = matches!(
-                status,
-                Some(HorizonStatus::OffRoute | HorizonStatus::Rerouting | HorizonStatus::Finished)
-            );
-            // A search still running ends through its own search_finished.
-            let searching = matches!(self.avoid, AvoidState::Searching { .. });
-            if expired || (off && !searching) {
+            if expired || left_route {
+                if let AvoidState::Searching { req_id, .. } = &self.avoid {
+                    let req_id = req_id.clone();
+                    self.planner.cancel_search(now, &req_id, fx);
+                }
                 let reason = if expired {
                     DismissReason::Expired
                 } else {

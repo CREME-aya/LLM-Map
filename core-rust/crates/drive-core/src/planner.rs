@@ -567,6 +567,35 @@ impl SearchPlanner {
         }
     }
 
+    /// Cancels a running (or stuck without cancel) `avoid_chip` search in the slot (e.g. on
+    /// off-route / route finished). The slot stays occupied until its `search_finished`.
+    /// Returns the cancelled `req_id` if a cancel went out.
+    pub fn cancel_avoid_search(&mut self, now: u64, fx: &mut Effects) -> Option<String> {
+        match &self.slot {
+            Slot::Running { req } if req.priority == SearchPriority::AvoidChip => {
+                let req = req.clone();
+                let id = req.req_id.clone();
+                Self::send_cancel(now, &req, fx);
+                self.slot = Slot::CancelRequested { req };
+                Some(id)
+            }
+            Slot::EngineStuck {
+                req,
+                cancel_sent: false,
+            } if req.priority == SearchPriority::AvoidChip => {
+                let req = req.clone();
+                let id = req.req_id.clone();
+                Self::send_cancel(now, &req, fx);
+                self.slot = Slot::EngineStuck {
+                    req,
+                    cancel_sent: true,
+                };
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
     fn send_cancel(now: u64, req: &SearchReq, fx: &mut Effects) {
         fx.planner_cmds.push(PlannerCmd::Cancel {
             req_id: req.req_id.clone(),
@@ -607,7 +636,9 @@ impl SearchPlanner {
         }
     }
 
-    /// A new route was committed: a waiting request made for another route is dropped.
+    /// A new route was committed: a waiting request or held result made for another route is
+    /// dropped, and a running `avoid_chip` search for another route gets `cancel` (the slot
+    /// stays occupied until its `search_finished`, whose `ok` is then `discarded_late`).
     pub fn on_route_changed(&mut self, now: u64, route_key: &RouteKey, fx: &mut Effects) {
         if self
             .pending
@@ -632,6 +663,27 @@ impl SearchPlanner {
                 Some(&h.req_id),
                 Some(detail),
             );
+        }
+        match &self.slot {
+            Slot::Running { req }
+                if req.priority == SearchPriority::AvoidChip && req.route_key != *route_key =>
+            {
+                let req = req.clone();
+                Self::send_cancel(now, &req, fx);
+                self.slot = Slot::CancelRequested { req };
+            }
+            Slot::EngineStuck {
+                req,
+                cancel_sent: false,
+            } if req.priority == SearchPriority::AvoidChip && req.route_key != *route_key => {
+                let req = req.clone();
+                Self::send_cancel(now, &req, fx);
+                self.slot = Slot::EngineStuck {
+                    req,
+                    cancel_sent: true,
+                };
+            }
+            _ => {}
         }
     }
 
@@ -970,5 +1022,41 @@ mod tests {
         // tracking again: nothing is committed
         p.release_held(3_000, CommitGate::Allowed, Some(&rk()), &mut fx);
         assert!(fx.planner_cmds.is_empty());
+    }
+
+    #[test]
+    fn on_route_changed_cancels_running_avoid_chip_and_keeps_slot() {
+        let mut p = SearchPlanner::new(SearchLimits::default());
+        let mut fx = Effects::default();
+        let k1 = rk();
+        let mut k2 = k1.clone();
+        k2.route_revision = U64Str(2);
+        p.request(1_000, SearchPriority::AvoidChip, k1.clone(), None, &mut fx);
+        let mut fx = Effects::default();
+        p.on_route_changed(1_200, &k2, &mut fx);
+        assert_eq!(
+            fx.planner_cmds,
+            vec![PlannerCmd::Cancel {
+                req_id: "r1".into()
+            }]
+        );
+        assert!(matches!(p.slot(), Slot::CancelRequested { req } if req.req_id == "r1"));
+        assert!(!p.is_idle(), "slot stays occupied until search_finished");
+        // late ok is discarded_late and frees the slot
+        let mut fx = Effects::default();
+        p.on_search_finished(
+            1_500,
+            "r1",
+            &k1,
+            SearchOutcome::Ok,
+            Some("f1"),
+            Some("b1"),
+            Some(&k2),
+            CommitGate::Allowed,
+            &mut fx,
+        );
+        assert!(fx.avoid_ready.is_empty());
+        assert!(fx.log.iter().any(|l| l.what == "discarded_late"));
+        assert_eq!(*p.slot(), Slot::Idle);
     }
 }

@@ -13,6 +13,7 @@ use contracts::tick::{
 };
 use contracts::RouteKey;
 use drive_core::avoid::{AvoidState, AvoidTargetKind};
+use drive_core::planner::Slot;
 use drive_core::{Session, SessionConfig};
 use serde_json::{json, Value};
 
@@ -1132,4 +1133,175 @@ fn route_commit_resets_the_chip() {
         1,
         "new route, new attempt"
     );
+}
+
+/// Replacing the current route via `dc_route_commit` while an `avoid_chip` search is running
+/// cancels it (slot stays occupied until `search_finished`); its late `ok` is `discarded_late`
+/// and produces no `evaluate_offer` / offer, after which the new route can start its own search.
+#[test]
+fn route_commit_cancels_running_avoid_search_and_discards_late() {
+    let (mut s, b, _) = started(SessionConfig {
+        avoid_budget_ms: 10_000,
+        ..config()
+    });
+    let k1 = key(&s);
+    assert!(matches!(s.planner().slot(), Slot::Running { req } if req.req_id == "r1"));
+
+    // Successful dc_route_commit replaces the route while r1 is still running.
+    let mut alt = b.clone();
+    alt.route_key.route_revision = contracts::U64Str(0);
+    s.issue_commit_for_test("r9", k1.clone());
+    s.route_commit(&RouteCommitRequest {
+        req_id: Some("r9".into()),
+        expected_route_key: Some(k1.clone()),
+        bundle: alt,
+    })
+    .unwrap();
+    assert!(matches!(
+        s.planner().slot(),
+        Slot::CancelRequested { req } if req.req_id == "r1"
+    ));
+    assert!(
+        !s.planner().is_idle(),
+        "slot stays held until search_finished"
+    );
+    assert_eq!(*s.avoid_state(), AvoidState::Idle);
+
+    // Next tick emits cancel{r1} and does not start a new search while r1 holds the slot.
+    let o = tick(&mut s, 1_500, Some(fix_xy(&b, 1_500, 11_000, 0)), vec![]);
+    assert_eq!(o.horizon.as_ref().unwrap().status, HorizonStatus::Tracking);
+    assert_eq!(
+        o.planner_cmds,
+        vec![PlannerCmd::Cancel {
+            req_id: "r1".into()
+        }]
+    );
+    assert!(logged(&o, "search_cancel_requested"));
+
+    // Another tick before search_finished: no duplicate cancel, still no new start.
+    let o = tick(&mut s, 2_000, Some(fix_xy(&b, 2_000, 12_000, 0)), vec![]);
+    assert!(o.planner_cmds.is_empty());
+    assert!(!s.planner().is_idle());
+
+    // Late ok for r1 -> discarded_late, no evaluate_offer, slot freed -> new route starts r2.
+    let o = tick(&mut s, 2_500, None, vec![finished(2_400, "r1", &k1, "ok")]);
+    assert!(logged(&o, "discarded_late"));
+    assert!(
+        !o.planner_cmds
+            .iter()
+            .any(|c| matches!(c, PlannerCmd::EvaluateOffer { .. })),
+        "no evaluate_offer for cancelled search"
+    );
+    assert_eq!(
+        s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 2_600,
+            alt_facts: facts(&k1.graph_version, 100_000),
+            base_facts: base_facts(&k1.graph_version, 100_000),
+        }),
+        AvoidOfferEvalResult::Declined {
+            reason: AvoidDeclineReason::NoPendingResult
+        }
+    );
+    assert_eq!(starts(&o, SearchPriority::AvoidChip), vec!["r2".to_owned()]);
+}
+
+/// A rejected `dc_route_commit` (`E_STALE`) leaves the running `avoid_chip` search untouched.
+#[test]
+fn failed_route_commit_does_not_cancel_running_avoid_search() {
+    let (mut s, b, _) = started(config());
+    let k1 = key(&s);
+    let mut alt = b.clone();
+    alt.route_key.route_revision = contracts::U64Str(0);
+    // No issued commit -> E_STALE.
+    assert!(s
+        .route_commit(&RouteCommitRequest {
+            req_id: Some("unknown".into()),
+            expected_route_key: Some(k1.clone()),
+            bundle: alt,
+        })
+        .is_err());
+    assert!(matches!(s.planner().slot(), Slot::Running { req } if req.req_id == "r1"));
+    let o = tick(&mut s, 1_300, None, vec![]);
+    assert!(o.planner_cmds.is_empty());
+    let o = tick(&mut s, 1_500, None, vec![finished(1_400, "r1", &k1, "ok")]);
+    assert!(matches!(
+        &o.planner_cmds[..],
+        [PlannerCmd::EvaluateOffer { req_id, .. }] if req_id == "r1"
+    ));
+}
+
+/// Even when `has_reroute()` is already true (e.g. a reroute ok is held while uncertain) so
+/// `on_fix` does not request a new reroute, confirming off-route still cancels a running
+/// `avoid_chip` search and discards its late `ok` as `discarded_late`.
+#[test]
+fn off_route_cancels_running_avoid_search_even_when_reroute_held() {
+    let b = main_line();
+    let mut s = session_with(
+        &b,
+        SessionConfig {
+            fix_stale_ms: 2_500,
+            avoid_budget_ms: 10_000,
+            ..config()
+        },
+    );
+    let k = key(&s);
+    // Track, then go off-route to start reroute r1.
+    tick(&mut s, 1_000, Some(fix_xy(&b, 1_000, 10_000, 0)), vec![]);
+    for i in 0..3u64 {
+        let at = 2_000 + i * 1_000;
+        tick(
+            &mut s,
+            at,
+            Some(fix_xy(&b, at, 12_000 + i as i64 * 1_500, 5_000)),
+            vec![],
+        );
+    }
+    // Let r1 (avoid_chip) finish first so r2 (reroute) starts.
+    let o = tick(&mut s, 4_200, None, vec![finished(4_100, "r1", &k, "ok")]);
+    assert_eq!(starts(&o, SearchPriority::Reroute), vec!["r2".to_owned()]);
+    // Recover onto route, then let fix go stale so status becomes uncertain, and r2 ok is held.
+    tick(&mut s, 4_500, Some(fix_xy(&b, 4_500, 20_000, 0)), vec![]);
+    let o = tick(&mut s, 7_500, None, vec![finished(7_400, "r2", &k, "ok")]);
+    assert_eq!(o.horizon.as_ref().unwrap().status, HorizonStatus::Uncertain);
+    assert!(s.planner().held().is_some());
+    assert!(s.planner().has_reroute());
+
+    // Start an avoid_chip search r3 while the reroute is held; then confirm off-route.
+    let o = s.request_search(7_600, SearchPriority::AvoidChip).unwrap();
+    assert_eq!(starts(&o, SearchPriority::AvoidChip), vec!["r3".to_owned()]);
+
+    let mut last = None;
+    for i in 0..3u64 {
+        let at = 8_000 + i * 500;
+        last = Some(tick(
+            &mut s,
+            at,
+            Some(fix_xy(&b, at, 22_000 + i as i64 * 1_500, 5_000)),
+            vec![],
+        ));
+    }
+    let off_out = last.unwrap();
+    assert_eq!(
+        off_out.horizon.as_ref().unwrap().status,
+        HorizonStatus::OffRoute
+    );
+    assert!(
+        off_out.planner_cmds.contains(&PlannerCmd::Cancel {
+            req_id: "r3".into()
+        }),
+        "running avoid_chip must be cancelled on off_route: {:?}",
+        off_out.planner_cmds
+    );
+    assert!(matches!(
+        s.planner().slot(),
+        Slot::CancelRequested { req } if req.req_id == "r3"
+    ));
+
+    // Late ok for r3 -> discarded_late, no offer, slot freed.
+    let fin = tick(&mut s, 9_500, None, vec![finished(9_400, "r3", &k, "ok")]);
+    assert!(logged(&fin, "discarded_late"));
+    assert!(fin.planner_cmds.is_empty());
+    assert_eq!(*s.planner().slot(), Slot::Idle);
+    assert_eq!(*s.avoid_state(), AvoidState::Idle);
 }

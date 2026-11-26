@@ -108,7 +108,8 @@ typedef struct dc_session dc_session;
           *                  | commit{req_id, route_key, undo_req_id?} | cancel_commit{req_id}
           *                  | evaluate_offer{req_id, facts_ref, base_facts_ref}],
           *   cancel{req_id} also comes for an avoid_chip search still running 1.5 s after its
-          *   start (04 §4.3; the slot stays occupied until its search_finished).
+          *   start (04 §4.3) or when the current route changes (dc_route_commit / off_route /
+          *   rerouting); the slot stays occupied until its search_finished (ok -> discarded_late).
           *   evaluate_offer: an avoid_chip ok (valid, tracking) with both refs -> call
           *   dc_avoid_offer_eval with the CandidateFacts behind them. Without both: no offer.
           *   "経路を確認中" is horizon.status off_route / rerouting (show_checking_route is abolished).
