@@ -139,6 +139,14 @@ class DcSession private constructor(
 
         fun tripScore(reqJson: ByteArray, coreApi: CoreApi): ByteArray = coreApi.tripScore(reqJson)
 
+        /**
+         * Stateless dc_exchange_validate: validates exchange-v1 JSON (IntentPreset / TripPlan /
+         * DriveDiary; schema/exchange.schema.json; 02 §2.1 #12, 06 §4.2). Enforce the 16 MB
+         * expanded-size limit when unzipping .drivediary before passing the extracted JSON here.
+         */
+        fun exchangeValidate(reqJson: ByteArray): ByteArray =
+            DcNative.exchangeValidate(reqJson) ?: throw OutOfMemoryError("dc_core: exchangeValidate result ByteArray allocation failed")
+
         /** Returns the session, or the error envelope bytes from dc_session_new. */
         fun open(configJson: ByteArray): Result<DcSession> = open(configJson, JniCoreApi)
 
