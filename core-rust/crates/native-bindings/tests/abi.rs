@@ -779,3 +779,100 @@ fn exchange_validate_through_c_abi() {
         assert_eq!(bad_20001["error"]["code"], "E_SCHEMA", "{bad_20001}");
     }
 }
+
+/// `dc_session_new` with `resume: {route_bundle, route_key}` through the C ABI (docs 04 §3.2,
+/// PR #23): starts `uncertain`, returns to `tracking` on a matching `Fix` with unchanged
+/// `ManeuverId.route_key`, subsequent `dc_route_commit` assigns current + 1, and an invalid
+/// `resume` fails with `E_SCHEMA` and sets `*out_session = NULL`.
+#[test]
+fn session_new_resume_through_c_abi() {
+    unsafe {
+        let bundle: Value = serde_json::from_slice(
+            &std::fs::read(schema_fixture_dir("valid").join("route-bundle.min.json")).unwrap(),
+        )
+        .unwrap();
+        let mut rk7 = bundle["route_key"].clone();
+        rk7["route_revision"] = "7".into();
+
+        // Invalid resume (route_revision "0") -> E_SCHEMA and *out_session = NULL.
+        let mut bad_s = ptr::dangling_mut();
+        let mut bad_rk = rk7.clone();
+        bad_rk["route_revision"] = "0".into();
+        let bad_cfg = serde_json::json!({"resume": {"route_bundle": bundle, "route_key": bad_rk}});
+        let v = take(dc_session_new(
+            din(&serde_json::to_vec(&bad_cfg).unwrap()),
+            &mut bad_s,
+        ));
+        assert_eq!(v["error"]["code"], "E_SCHEMA", "{v}");
+        assert!(bad_s.is_null());
+
+        // Valid resume at route_revision "7".
+        let cfg = serde_json::json!({"resume": {"route_bundle": bundle, "route_key": rk7}});
+        let mut s = ptr::null_mut();
+        let v = take(dc_session_new(
+            din(&serde_json::to_vec(&cfg).unwrap()),
+            &mut s,
+        ));
+        assert_eq!(v, serde_json::json!({"ok": true, "data": {}}));
+        assert!(!s.is_null());
+
+        // First tick (no Fix): uncertain, exact route_key & ManeuverId.route_key preserved.
+        let o0 = take(dc_tick(s, din(br#"{"now_mono_ms":10}"#)));
+        assert_eq!(o0["data"]["horizon"]["status"], "uncertain", "{o0}");
+        assert_eq!(o0["data"]["horizon"]["route_key"], rk7);
+        assert_eq!(
+            o0["data"]["horizon"]["upcoming"][0]["maneuver"]["id"]["route_key"],
+            rk7
+        );
+
+        // On-route Fix (50 m east of start): transitions to tracking, route_key unchanged.
+        let fix_tick = serde_json::json!({
+            "now_mono_ms": 20,
+            "fix": {"at_mono_ms": 20, "lat_e7": 350000000, "lon_e7": 1390005483, "acc_cm": 300}
+        });
+        let o1 = take(dc_tick(s, din(&serde_json::to_vec(&fix_tick).unwrap())));
+        assert_eq!(o1["data"]["horizon"]["status"], "tracking", "{o1}");
+        assert_eq!(o1["data"]["horizon"]["route_key"], rk7);
+        assert_eq!(
+            o1["data"]["horizon"]["upcoming"][0]["maneuver"]["id"]["route_key"],
+            rk7
+        );
+        assert_eq!(o1["data"]["horizon"]["upcoming"][0]["from_vehicle_m"], 150);
+
+        // 3 off-route fixes -> reroute r1 -> search_finished(ok) -> commit -> dc_route_commit rev 8.
+        for t in [30u64, 31, 32] {
+            let off = serde_json::json!({
+                "now_mono_ms": t,
+                "fix": {"at_mono_ms": t, "lat_e7": 350100000, "lon_e7": 1390005483, "acc_cm": 300}
+            });
+            take(dc_tick(s, din(&serde_json::to_vec(&off).unwrap())));
+        }
+        let fin = serde_json::json!({
+            "now_mono_ms": 40,
+            "events": [{
+                "at_mono_ms": 40, "kind": "search_finished", "req_id": "r1",
+                "route_key": rk7, "graph_version": rk7["graph_version"],
+                "outcome": "ok", "engine_ms": 5
+            }]
+        });
+        let o2 = take(dc_tick(s, din(&serde_json::to_vec(&fin).unwrap())));
+        assert_eq!(
+            o2["data"]["planner_cmds"],
+            serde_json::json!([{"cmd": "commit", "req_id": "r1", "route_key": rk7}]),
+            "{o2}"
+        );
+        let commit_req = serde_json::json!({
+            "req_id": "r1",
+            "expected_route_key": rk7,
+            "bundle": bundle
+        });
+        let committed = take(dc_route_commit(
+            s,
+            din(&serde_json::to_vec(&commit_req).unwrap()),
+        ));
+        assert_eq!(committed["ok"], true, "{committed}");
+        assert_eq!(committed["data"]["route_key"]["route_revision"], "8");
+
+        dc_session_free(s);
+    }
+}

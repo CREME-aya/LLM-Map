@@ -16,7 +16,7 @@ use contracts::facts::{AvoidDeclineReason, AvoidOfferEvalRequest, AvoidOfferEval
 use contracts::horizon::{HorizonStatus, ManeuverHorizon, ManeuverId, UPCOMING_MAX};
 use contracts::override_types::{RejectCode, ValidateOverrideRequest, ValidateOverrideResult};
 use contracts::plan::{PlanCandidates, TripPlanSnapshot};
-use contracts::route::{RouteCommitRequest, RouteCommitResult};
+use contracts::route::{RouteBundle, RouteCommitRequest, RouteCommitResult};
 use contracts::tick::{
     DismissReason, DistanceClass, EventBody, Fix, LogEvent, PlannerCmd, SaveForLaterReason,
     SearchPriority, TapAction, TextClass, ThermalStatus, TickInput, TickOutput, UiCmd, VoiceCmd,
@@ -25,10 +25,23 @@ use contracts::tick::{
 use contracts::{ErrorCode, RouteKey};
 use serde::Deserialize;
 
+/// Optional `E_PANIC` recovery state passed to `dc_session_new` (docs 04 §3.2, PR #23):
+/// loads `route_bundle` under the given `route_key` without re-assigning `route_revision`
+/// and without `req_id` matching (the sole exception to `dc_route_commit`'s guard).
+/// Alignment starts from `uncertain`; P3 spoken history, avoid-chip attempts, held results,
+/// and active plans are not carried over.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeConfig {
+    pub route_bundle: RouteBundle,
+    pub route_key: RouteKey,
+}
+
 /// `dc_session_new` config. TODO(abi-v1): config contents are not specified anywhere;
 /// the provisional search limits (03 §3.1 / 07 §1) and the off-route thresholds (07 §1,
 /// 04 §3.1: policy values, not per route) can be overridden, each defaulting to the 07 §1
-/// initial value. Unknown fields are rejected.
+/// initial value. Optional `resume` recovers a route after `E_PANIC` (04 §3.2). Unknown
+/// fields are rejected.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SessionConfig {
@@ -88,6 +101,8 @@ pub struct SessionConfig {
     pub p3_safety_margin_ms: u64,
     /// Window after `Completed` / `Interrupted` for L3 `BMK` (ms; 05 §6.2: 60 s, provisional).
     pub p3_bmk_window_ms: u64,
+    /// Optional recovery route for recreating a session after `E_PANIC` (04 §3.2).
+    pub resume: Option<ResumeConfig>,
 }
 
 impl Default for SessionConfig {
@@ -125,6 +140,7 @@ impl Default for SessionConfig {
             p3_tts_prep_ms: h.tts_prep_ms,
             p3_safety_margin_ms: h.safety_margin_ms,
             p3_bmk_window_ms: h.bmk_window_ms,
+            resume: None,
         }
     }
 }
@@ -302,10 +318,25 @@ pub struct Session {
 
 impl Session {
     pub fn new(config: SessionConfig) -> Self {
+        Self::try_new(config).expect("invalid SessionConfig")
+    }
+
+    /// Creates a session from `config`, validating thresholds and optionally loading a
+    /// `resume{route_bundle, route_key}` route without re-assigning `route_revision`
+    /// (docs 04 §3.2, PR #23).
+    pub fn try_new(config: SessionConfig) -> Result<Self, CoreError> {
+        config
+            .validate()
+            .map_err(|e| CoreError::new(ErrorCode::Schema, format!("config: {e}")))?;
         let align_cfg = config.align();
         let history_cfg = config.history();
-        Self {
-            planner: SearchPlanner::new(config.limits()),
+        let limits = config.limits();
+        let eta_factors = config.eta_factors();
+        let avoid_cfg = config.avoid();
+        let drive_start_speed_cm_s = config.drive_start_speed_cm_s;
+        let drive_start_hold_ms = config.drive_start_hold_ms;
+        let mut session = Self {
+            planner: SearchPlanner::new(limits),
             last_now_mono_ms: None,
             current_route_key: None,
             thermal: ThermalLevel::None,
@@ -313,9 +344,9 @@ impl Session {
             route: None,
             aligner: Aligner::new(align_cfg),
             finished: false,
-            frames: HorizonFrames::new(config.eta_factors()),
+            frames: HorizonFrames::new(eta_factors),
             last_fix_at: None,
-            avoid_cfg: config.avoid(),
+            avoid_cfg,
             detour: DetourPolicy::default(),
             avoid: AvoidState::Idle,
             avoid_tried: Vec::new(),
@@ -326,22 +357,97 @@ impl Session {
             pending_log: Vec::new(),
             issued_commits: Vec::new(),
             undo_return: None,
-            drive_start_speed_cm_s: config.drive_start_speed_cm_s,
-            drive_start_hold_ms: config.drive_start_hold_ms,
+            drive_start_speed_cm_s,
+            drive_start_hold_ms,
             drive_fast_since_mono_ms: None,
             drive_last_fix_at_mono_ms: None,
             history: HistoryScheduler::new(history_cfg),
             last_fix_lateral_ok: false,
             last_fix_acc_and_bearing_ok: false,
+        };
+        if let Some(resume) = config.resume {
+            session.load_resume(resume)?;
         }
+        Ok(session)
+    }
+
+    fn load_resume(&mut self, resume: ResumeConfig) -> Result<(), CoreError> {
+        let rk = &resume.route_key;
+        let bk = &resume.route_bundle.route_key;
+        if rk.trip_id.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::Schema,
+                "resume: route_key.trip_id must not be empty",
+            ));
+        }
+        if rk.graph_version.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::Schema,
+                "resume: route_key.graph_version must not be empty",
+            ));
+        }
+        if rk.route_revision.0 == 0 {
+            return Err(CoreError::new(
+                ErrorCode::Schema,
+                "resume: route_key.route_revision must be >= 1",
+            ));
+        }
+        if bk.route_revision.0 != 0 {
+            return Err(CoreError::new(
+                ErrorCode::Schema,
+                format!(
+                    "resume: route_bundle route_revision must be \"0\", got {}",
+                    bk.route_revision.0
+                ),
+            ));
+        }
+        if bk.trip_id != rk.trip_id {
+            return Err(CoreError::new(
+                ErrorCode::Schema,
+                format!(
+                    "resume: route_bundle trip_id {} != route_key {}",
+                    bk.trip_id, rk.trip_id
+                ),
+            ));
+        }
+        if bk.trip_revision != rk.trip_revision {
+            return Err(CoreError::new(
+                ErrorCode::Schema,
+                format!(
+                    "resume: route_bundle trip_revision {} != route_key {}",
+                    bk.trip_revision.0, rk.trip_revision.0
+                ),
+            ));
+        }
+        if bk.graph_version != rk.graph_version {
+            return Err(CoreError::new(
+                ErrorCode::Schema,
+                format!(
+                    "resume: route_bundle graph_version {} != route_key {}",
+                    bk.graph_version, rk.graph_version
+                ),
+            ));
+        }
+        let mut loaded = LoadedRoute::load(&resume.route_bundle)
+            .map_err(|e| CoreError::new(ErrorCode::Schema, format!("resume route_bundle: {e}")))?;
+        // Keep the caller's route_revision as-is so ManeuverId.route_key does not change.
+        loaded.assign_route_key(resume.route_key);
+        self.current_route_key = Some(loaded.route_key.clone());
+        self.history.on_route_changed(
+            0,
+            &loaded.history_pois,
+            &mut self.pending_voice,
+            &mut self.pending_ui,
+            &mut self.pending_log,
+        );
+        self.route = Some(loaded);
+        Ok(())
     }
 
     pub fn from_json(config_json: &[u8]) -> Result<Self, CoreError> {
         let cfg: SessionConfig = serde_json::from_slice(config_json)
             .map_err(|e| CoreError::new(ErrorCode::Schema, format!("config: {e}")))?;
-        cfg.validate()
-            .map_err(|e| CoreError::new(ErrorCode::Schema, format!("config: {e}")))?;
-        Ok(Self::new(cfg))
+        Self::try_new(cfg)
     }
 
     pub fn aligner(&self) -> &Aligner {

@@ -14,4 +14,4 @@ pub mod planner;
 pub mod route;
 pub mod session;
 
-pub use session::{CoreError, Session, SessionConfig};
+pub use session::{CoreError, ResumeConfig, Session, SessionConfig};

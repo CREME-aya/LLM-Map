@@ -33,6 +33,12 @@ typedef struct dc_session dc_session;
 /* 1  */ uint32_t dc_abi_version(void);                 /* upper 16 bit = ABI, lower 16 bit = schema */
 /* 2  */ void     dc_buf_free(dc_out buf);              /* {NULL,0} is a no-op */
 /* 3  */ dc_out   dc_session_new(dc_in config_json, dc_session** out_session); /* on failure *out = NULL */
+         /* config_json: optional policy overrides (07 §1) and optional E_PANIC recovery
+          *   resume: {route_bundle: RouteBundle (route_revision "0"), route_key: RouteKey (route_revision >= 1)}
+          *   (04 §3.2). Loads route_bundle under the given route_key without re-assigning
+          *   route_revision and without req_id matching (the sole exception), starting alignment
+          *   at uncertain. P3 spoken history, avoid-chip attempts, held results, and plans are
+          *   not carried over. Subsequent dc_route_commit assigns route_key.route_revision + 1. */
 /* 4  */ void     dc_session_free(dc_session* s);       /* NULL is safe. Double free is undefined.
                                                          * Called on explicit actor close, never from a GC finalizer. */
 

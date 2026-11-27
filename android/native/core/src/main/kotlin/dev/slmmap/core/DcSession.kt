@@ -114,7 +114,14 @@ class DcSession private constructor(private var handle: Long) : Closeable {
     }
 
     companion object {
-        /** Returns the session, or the error envelope bytes from dc_session_new. */
+        /**
+         * Opens a session (`dc_session_new`), returning the session or the error envelope.
+         * After `E_PANIC` (docs 04 §3.2), stop all audio and reopen with
+         * `{"resume": {"route_bundle": <kept RouteBundle>, "route_key": <current RouteKey>}}`
+         * so the active route keeps its `route_revision` (and `ManeuverId.route_key`) and
+         * restarts alignment from `uncertain`; then re-send current `history_consent`,
+         * `call_state`, `audio_focus_lost`, and `thermal` events on the first tick.
+         */
         fun open(configJson: ByteArray): Result<DcSession> {
             check(DcNative.abiVersion() == DcNative.EXPECTED_ABI_VERSION) { "dc_core ABI mismatch" }
             val out = LongArray(1)
