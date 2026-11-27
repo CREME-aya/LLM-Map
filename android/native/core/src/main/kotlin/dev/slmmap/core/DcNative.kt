@@ -37,6 +37,7 @@ object DcNative {
 
     @JvmStatic external fun rank(input: ByteArray): ByteArray?
     @JvmStatic external fun tripScore(input: ByteArray): ByteArray?
+    /** dc_exchange_validate: validates an exchange-v1 JSON document (06 §4.2). */
     @JvmStatic external fun exchangeValidate(input: ByteArray): ByteArray?
 
     const val EXPECTED_ABI_VERSION: Int = 0x0001_0001

@@ -155,6 +155,16 @@ pub fn avoid_offer_eval(s: &mut Session, input: &[u8]) -> Vec<u8> {
     }
 }
 
+/// `dc_exchange_validate(req_json)` → validates an `exchange-v1` document (`IntentPreset` |
+/// `TripPlan` | `DriveDiary`, `schema/exchange.schema.json` + semantic rules, docs 06 §4.2)
+/// and returns the validated document on success or `E_SCHEMA` on failure.
+pub fn exchange_validate(input: &[u8]) -> Vec<u8> {
+    match drive_core::exchange::validate_json(input) {
+        Ok(doc) => envelope_ok(&doc),
+        Err(e) => err(e),
+    }
+}
+
 /// Placeholder for functions whose logic is not in this skeleton.
 /// Still checks that the input is well-formed JSON so the transport can be tested.
 pub fn unimplemented(name: &str, input: &[u8]) -> Vec<u8> {

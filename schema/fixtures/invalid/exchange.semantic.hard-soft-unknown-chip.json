@@ -1,0 +1,13 @@
+{
+  "kind": "intent_preset",
+  "schema_version": 1,
+  "preset_id": "preset-bad-hard-soft",
+  "name": "テスト",
+  "chips": ["avoid_unprotected_right"],
+  "hard_soft": {
+    "avoid_unprotected_right": "hard",
+    "not_in_chips": "soft"
+  },
+  "detour": "standard",
+  "weights_permille": { "right_turn": 1000, "narrow_road": 1000, "merge": 1000 }
+}

@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slm-map.invalid/schema/exchange.schema.json",
+  "title": "exchange-v1 (IntentPreset / TripPlan / DriveDiary)",
+  "description": "Serverless exchange format shared between Android (Rust dc_exchange_validate) and Web (TypeScript Zod). Source: docs 06 §4.2 (PR #22, provisional numeric limits). Root selects one of IntentPreset, TripPlan, DriveDiary via `kind` (oneOf); schema_version = 1 is required; additionalProperties: false on every object level (except IntentPreset.hard_soft, which is a map from chip_id to hard|soft). Semantic rules that JSON Schema cannot express (enforced identically by Rust and Zod): (1) DriveDiary total points across all track.segments <= 20000, (2) DriveDiary non-null t_offset_s non-decreasing across all track.segments (equal seconds allowed, null skipped), (3) IntentPreset hard_soft keys must be a subset of chips.",
+  "oneOf": [
+    { "$ref": "#/$defs/IntentPreset" },
+    { "$ref": "#/$defs/TripPlan" },
+    { "$ref": "#/$defs/DriveDiary" }
+  ],
+  "$defs": {
+    "LatE7": {
+      "type": "integer",
+      "minimum": -900000000,
+      "maximum": 900000000
+    },
+    "LonE7": {
+      "type": "integer",
+      "minimum": -1800000000,
+      "maximum": 1800000000
+    },
+    "U32": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "HardSoft": {
+      "enum": ["hard", "soft"]
+    },
+    "Detour": {
+      "enum": ["standard", "tight"]
+    },
+    "HistoryMode": {
+      "enum": ["off", "on"]
+    },
+    "HistoryOutcome": {
+      "enum": ["completed", "interrupted", "saved"]
+    },
+    "WeightPermille": {
+      "type": "integer",
+      "minimum": 250,
+      "maximum": 4000
+    },
+    "WeightsPermille": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["right_turn", "narrow_road", "merge"],
+      "properties": {
+        "right_turn": { "$ref": "#/$defs/WeightPermille" },
+        "narrow_road": { "$ref": "#/$defs/WeightPermille" },
+        "merge": { "$ref": "#/$defs/WeightPermille" }
+      }
+    },
+    "IntentPreset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "schema_version",
+        "preset_id",
+        "name",
+        "chips",
+        "hard_soft",
+        "detour",
+        "weights_permille"
+      ],
+      "properties": {
+        "kind": { "const": "intent_preset" },
+        "schema_version": { "const": 1 },
+        "preset_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "chips": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "hard_soft": {
+          "type": "object",
+          "propertyNames": { "minLength": 1 },
+          "maxProperties": 8,
+          "additionalProperties": { "$ref": "#/$defs/HardSoft" },
+          "description": "Map from chip_id to hard|soft. Every key must be present in chips (enforced by Rust and Zod)."
+        },
+        "detour": { "$ref": "#/$defs/Detour" },
+        "weights_permille": { "$ref": "#/$defs/WeightsPermille" }
+      }
+    },
+    "Place": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lat_e7", "lon_e7"],
+      "properties": {
+        "lat_e7": { "$ref": "#/$defs/LatE7" },
+        "lon_e7": { "$ref": "#/$defs/LonE7" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "vehicle_entry_id": { "$ref": "common.schema.json#/$defs/U64Str" }
+      }
+    },
+    "TripPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "schema_version",
+        "origin",
+        "vias",
+        "destination",
+        "history_mode"
+      ],
+      "properties": {
+        "kind": { "const": "trip_plan" },
+        "schema_version": { "const": 1 },
+        "origin": { "$ref": "#/$defs/Place" },
+        "vias": {
+          "type": "array",
+          "maxItems": 5,
+          "items": { "$ref": "#/$defs/Place" }
+        },
+        "destination": { "$ref": "#/$defs/Place" },
+        "preset_ref": { "type": "string", "minLength": 1 },
+        "history_mode": { "$ref": "#/$defs/HistoryMode" }
+      }
+    },
+    "TrackPoint": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "prefixItems": [
+        { "$ref": "#/$defs/LatE7" },
+        { "$ref": "#/$defs/LonE7" },
+        {
+          "oneOf": [
+            { "$ref": "#/$defs/U32" },
+            { "type": "null" }
+          ]
+        }
+      ],
+      "items": false
+    },
+    "TrackSegment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["points"],
+      "properties": {
+        "points": {
+          "type": "array",
+          "maxItems": 20000,
+          "items": { "$ref": "#/$defs/TrackPoint" }
+        }
+      }
+    },
+    "Track": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["segments"],
+      "properties": {
+        "segments": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TrackSegment" }
+        }
+      }
+    },
+    "AvoidedStats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["right_unprotected", "narrow_m", "merges"],
+      "properties": {
+        "right_unprotected": { "$ref": "#/$defs/U32" },
+        "narrow_m": { "$ref": "#/$defs/U32" },
+        "merges": { "$ref": "#/$defs/U32" }
+      }
+    },
+    "HistoryEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["poi_id", "outcome"],
+      "properties": {
+        "poi_id": { "type": "string", "minLength": 1 },
+        "outcome": { "$ref": "#/$defs/HistoryOutcome" }
+      }
+    },
+    "DriveDiary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "schema_version",
+        "trip_id",
+        "started_at_unix_s",
+        "track",
+        "avoided",
+        "history"
+      ],
+      "properties": {
+        "kind": { "const": "drive_diary" },
+        "schema_version": { "const": 1 },
+        "trip_id": { "type": "string", "minLength": 1 },
+        "started_at_unix_s": { "$ref": "common.schema.json#/$defs/UnixS" },
+        "track": { "$ref": "#/$defs/Track" },
+        "avoided": { "$ref": "#/$defs/AvoidedStats" },
+        "history": {
+          "type": "array",
+          "maxItems": 200,
+          "items": { "$ref": "#/$defs/HistoryEntry" }
+        }
+      }
+    }
+  }
+}

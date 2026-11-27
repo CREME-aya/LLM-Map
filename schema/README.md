@@ -11,11 +11,14 @@ The contract shared by Web (Zod) and Rust (serde) (ADR-0002 §4). All files use 
 | `personal-routing-override.schema.json` | Expanded form of the 1-line `OVR` code | `Applied.override` from `dc_validate_override` |
 | `route-bundle.schema.json` | `RouteBundle` (route body: legs → chunks with `origin_e7` + Q16 factors + integer cm points / `seg_along_cm` / `bearing_cdeg`, edges with `cum_time_ms`, `Maneuver` via `$ref`) and `$defs/RouteCommitRequest` `{req_id, expected_route_key \| null, bundle}` (02 §2.1 #9, 04 §3.1; fixed-point contract in the description, provisional) | `dc_route_commit` in |
 | `tick.schema.json` | `dc_tick` v2: `TickInput` / `Fix` / `Event` (all v2 kinds) / `TickOutput` / `PlannerCmd` / `UiCmd` / `LogEvent` (root = TickInput or TickOutput; specific types under `$defs`) | `dc_tick` in / out |
+| `exchange.schema.json` | `exchange-v1` (`IntentPreset` / `TripPlan` / `DriveDiary`, tagged by `kind` via `oneOf`, `schema_version = 1`, `lat_e7`/`lon_e7`, `U64Str`; 06 §4.2) | `dc_exchange_validate`, Web Zod |
 | `slm/override.gbnf` | Canonical GBNF grammar for the driving-time 1-line L3 command code (03 §4.1) | `:inference` (`llama.cpp`), `drive-core` parser conformance, Gate 4 harness |
 | `slm/expected_codes.json` | Canonical specification of 1-line command codes, deterministic phrase dictionary, OVR canonical order, and Gate 4 scoring policy (03 §4.1 / 07 §2.3) | Gate 4 harness (`pipeline/harness/gate4/`), Rust dict prefilter |
 
-- `fixtures/valid/<schema>.*.json` must pass the schema; `fixtures/invalid/<schema>.*.json` must fail it.
-  This is checked by `core-rust/crates/contracts/tests/schema_fixtures.rs`.
+- `fixtures/valid/<schema>.*.json` must pass the schema; `fixtures/invalid/<schema>.*.json` must fail it
+  (except `exchange.semantic.*.json`, which pass `exchange.schema.json` structurally and fail the shared
+  Rust + Zod semantic rules: cross-segment `t_offset_s` monotonicity, total points ≤ 20,000, `hard_soft` keys ⊆ `chips`).
+  This is checked by `core-rust/crates/contracts/tests/schema_fixtures.rs` and `core-rust/crates/drive-core/tests/exchange.rs`.
 - The sidecar binary spec is `pipeline/packs/sidecar-format.md` (sol6.2さん).
 - The `dc_tick` `TickInput`/`TickOutput` types are canonical in ADR-0008; `tick.schema.json` mirrors them and `contracts::tick`.
   The contracts tests check that the serde types and the tick fixtures (`fixtures/*/tick.*.json`, `core-rust/tests/fixtures/tick/`) agree with it.

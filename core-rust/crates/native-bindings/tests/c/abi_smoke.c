@@ -39,7 +39,8 @@ int main(void) {
     fails += expect(dc_plan_candidates(NULL, in_str("{}")), "E_INVALID_HANDLE", "plan_candidates(NULL)");
     fails += expect(dc_rank(in_str("{}")), "E_UNIMPLEMENTED", "rank");
     fails += expect(dc_trip_score(in_str("{}")), "E_UNIMPLEMENTED", "trip_score");
-    fails += expect(dc_exchange_validate(in_str("{}")), "E_UNIMPLEMENTED", "exchange_validate");
+    fails += expect(dc_exchange_validate(in_str("{}")), "E_SCHEMA", "exchange_validate(empty)");
+    fails += expect(dc_exchange_validate(in_str("{\"kind\":\"intent_preset\",\"schema_version\":1,\"preset_id\":\"p1\",\"name\":\"test\",\"chips\":[\"avoid_narrow\"],\"hard_soft\":{\"avoid_narrow\":\"soft\"},\"detour\":\"standard\",\"weights_permille\":{\"right_turn\":1000,\"narrow_road\":1500,\"merge\":1000}}")), "\"ok\":true", "exchange_validate(valid)");
     fails += expect(dc_tick(NULL, in_str("{}")), "E_INVALID_HANDLE", "tick(NULL)");
     dc_session_free(s);
     dc_session_free(NULL);

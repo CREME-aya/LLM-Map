@@ -1,0 +1,8 @@
+{
+  "kind": "trip_plan",
+  "schema_version": 1,
+  "origin": { "lat_e7": 900000001, "lon_e7": 1397671250 },
+  "vias": [],
+  "destination": { "lat_e7": 353192250, "lon_e7": 1395466870 },
+  "history_mode": "off"
+}

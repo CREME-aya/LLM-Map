@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const BASE: &str = "https://slm-map.invalid/schema/";
-const SCHEMAS: [&str; 7] = [
+const SCHEMAS: [&str; 8] = [
     "common",
     "trip-plan-snapshot",
     "candidate-facts",
@@ -17,6 +17,7 @@ const SCHEMAS: [&str; 7] = [
     "personal-routing-override",
     "tick",
     "route-bundle",
+    "exchange",
 ];
 
 fn schema_dir() -> PathBuf {
@@ -134,12 +135,83 @@ fn invalid_fixtures_fail() {
     assert!(fx.len() >= 5);
     for (schema, path) in fx {
         let v = load(&path);
-        assert!(
-            !compile(&schema).is_valid(&v),
-            "{} should be invalid",
+        let name = path.file_name().unwrap().to_string_lossy();
+        if name.starts_with("exchange.semantic.") {
+            // Semantic-only invalid fixtures pass JSON Schema structurally and are
+            // rejected by drive_core::exchange::validate (and Web Zod).
+            assert!(
+                compile(&schema).is_valid(&v),
+                "{} should pass JSON Schema (semantic-only failure)",
+                path.display()
+            );
+        } else {
+            assert!(
+                !compile(&schema).is_valid(&v),
+                "{} should be invalid",
+                path.display()
+            );
+        }
+    }
+}
+
+/// contracts::exchange::ExchangeDocument agrees with exchange.schema.json on every
+/// valid and schema-invalid fixture (round-tripping valid documents identically).
+#[test]
+fn rust_mirror_agrees_on_exchange() {
+    use contracts::exchange::ExchangeDocument;
+    let c = compile("exchange");
+    let mut valid_n = 0;
+    let mut schema_invalid_n = 0;
+    let mut semantic_invalid_n = 0;
+    for (schema, path) in fixtures("valid") {
+        if schema != "exchange" {
+            continue;
+        }
+        valid_n += 1;
+        let v = load(&path);
+        let parsed: ExchangeDocument =
+            serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let back = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(back, v, "round trip {}", path.display());
+        assert_eq!(
+            errors(&c, &back),
+            Vec::<String>::new(),
+            "{}",
             path.display()
         );
     }
+    for (schema, path) in fixtures("invalid") {
+        if schema != "exchange" {
+            continue;
+        }
+        let v = load(&path);
+        let name = path.file_name().unwrap().to_string_lossy();
+        let parsed = serde_json::from_value::<ExchangeDocument>(v.clone());
+        if name.starts_with("exchange.semantic.") {
+            semantic_invalid_n += 1;
+            assert!(
+                parsed.is_ok(),
+                "serde should accept semantic fixture {}",
+                path.display()
+            );
+        } else {
+            schema_invalid_n += 1;
+            assert!(
+                parsed.is_err(),
+                "serde should reject schema-invalid fixture {}",
+                path.display()
+            );
+        }
+    }
+    assert!(valid_n >= 4, "valid exchange fixtures: {valid_n}");
+    assert!(
+        schema_invalid_n >= 10,
+        "schema-invalid exchange fixtures: {schema_invalid_n}"
+    );
+    assert!(
+        semantic_invalid_n >= 3,
+        "semantic-invalid exchange fixtures: {semantic_invalid_n}"
+    );
 }
 
 /// contracts::plan::TripPlanSnapshot (input of Session::plan_candidates) agrees with

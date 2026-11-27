@@ -1,0 +1,30 @@
+{
+  "kind": "drive_diary",
+  "schema_version": 1,
+  "trip_id": "trip-two-segments",
+  "started_at_unix_s": 1795664400,
+  "track": {
+    "segments": [
+      {
+        "points": [
+          [356810000, 1397670000, 0],
+          [356820000, 1397680000, 10],
+          [356825000, 1397685000, 10]
+        ]
+      },
+      {
+        "points": [
+          [356850000, 1397710000, null],
+          [356860000, 1397720000, 10],
+          [356870000, 1397730000, 45]
+        ]
+      }
+    ]
+  },
+  "avoided": {
+    "right_unprotected": 0,
+    "narrow_m": 0,
+    "merges": 0
+  },
+  "history": []
+}

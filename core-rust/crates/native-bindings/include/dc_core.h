@@ -165,7 +165,15 @@ typedef struct dc_session dc_session;
           *   right turns (right_unprotected + right_signal_unknown_protection +
           *   right_signal_unknown) and narrow_m (confirmed + inferred) not longer; for a narrow
           *   target shorter narrow_m and avoid right turns not more. Result shape provisional. */
-/* 12 */ dc_out   dc_exchange_validate(dc_in req_json);                        /* {kind, payload} (TODO: E_UNIMPLEMENTED) */
+/* 12 */ dc_out   dc_exchange_validate(dc_in req_json);
+          /* in : exchange-v1 JSON (schema/exchange.schema.json; docs 06 §4.2):
+           *      IntentPreset (kind:"intent_preset") | TripPlan (kind:"trip_plan")
+           *      | DriveDiary (kind:"drive_diary"), schema_version: 1, additionalProperties: false.
+           *      Also enforces cross-field / cross-segment rules shared with Web Zod:
+           *      - DriveDiary total points across all track.segments <= 20000
+           *      - DriveDiary non-null t_offset_s non-decreasing across all segments (equal seconds allowed)
+           *      - IntentPreset hard_soft keys must be present in chips; weights_permille in 250..=4000
+           * out: validated exchange-v1 document (shape provisional) on ok:true, else E_SCHEMA. */
 
 #ifdef __cplusplus
 }

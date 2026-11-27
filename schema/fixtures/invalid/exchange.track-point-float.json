@@ -1,0 +1,15 @@
+{
+  "kind": "drive_diary",
+  "schema_version": 1,
+  "trip_id": "trip-float",
+  "started_at_unix_s": 1795660800,
+  "track": {
+    "segments": [
+      {
+        "points": [[35.681236, 1397671250, 0]]
+      }
+    ]
+  },
+  "avoided": { "right_unprotected": 0, "narrow_m": 0, "merges": 0 },
+  "history": []
+}

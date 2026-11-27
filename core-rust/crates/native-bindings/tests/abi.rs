@@ -110,14 +110,14 @@ fn null_handle_and_bad_json() {
 #[test]
 fn unimplemented_functions_are_explicit() {
     unsafe {
-        for v in [
-            take(dc_rank(din(b"{}"))),
-            take(dc_trip_score(din(b"{}"))),
-            take(dc_exchange_validate(din(b"{}"))),
-        ] {
+        for v in [take(dc_rank(din(b"{}"))), take(dc_trip_score(din(b"{}")))] {
             assert_eq!(v["error"]["code"], "E_UNIMPLEMENTED");
         }
         assert_eq!(take(dc_rank(din(b"nope")))["error"]["code"], "E_SCHEMA");
+        assert_eq!(
+            take(dc_exchange_validate(din(b"{}")))["error"]["code"],
+            "E_SCHEMA"
+        );
         assert_eq!(
             take(dc_route_commit(ptr::null_mut(), din(b"{}")))["error"]["code"],
             "E_INVALID_HANDLE"
@@ -713,5 +713,69 @@ fn p3_history_and_bmk_through_c_abi() {
         );
 
         dc_session_free(s);
+    }
+}
+
+/// `dc_exchange_validate` through the C ABI (docs 06 §4.2, PR #22): accepts every valid
+/// `schema/fixtures/valid/exchange.*.json` and returns `E_SCHEMA` for every invalid
+/// `schema/fixtures/invalid/exchange.*.json` (both schema-invalid and semantic-invalid),
+/// plus 20,000 vs 20,001 total points.
+#[test]
+fn exchange_validate_through_c_abi() {
+    unsafe {
+        let mut valid_n = 0;
+        let mut invalid_n = 0;
+        for (kind, want_ok) in [("valid", true), ("invalid", false)] {
+            let mut files: Vec<_> = std::fs::read_dir(schema_fixture_dir(kind))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("exchange.")
+                })
+                .collect();
+            files.sort();
+            for p in files {
+                let bytes = std::fs::read(&p).unwrap();
+                let v = take(dc_exchange_validate(din(&bytes)));
+                if want_ok {
+                    valid_n += 1;
+                    assert_eq!(v["ok"], true, "{} -> {v}", p.display());
+                    let expected: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(v["data"], expected, "{}", p.display());
+                } else {
+                    invalid_n += 1;
+                    assert_eq!(v["error"]["code"], "E_SCHEMA", "{} -> {v}", p.display());
+                }
+            }
+        }
+        assert!(valid_n >= 4, "{valid_n}");
+        assert!(invalid_n >= 13, "{invalid_n}");
+
+        // 20,000 points across 2 segments -> ok; 20,001 -> E_SCHEMA
+        let make_diary = |n0: usize, n1: usize| {
+            let seg0: Vec<Value> = (0..n0)
+                .map(|i| serde_json::json!([356_800_000, 1_397_600_000, i]))
+                .collect();
+            let seg1: Vec<Value> = (n0..n0 + n1)
+                .map(|i| serde_json::json!([356_810_000, 1_397_610_000, i]))
+                .collect();
+            serde_json::to_vec(&serde_json::json!({
+                "kind": "drive_diary",
+                "schema_version": 1,
+                "trip_id": "t-20k",
+                "started_at_unix_s": 1_795_660_800u64,
+                "track": { "segments": [{ "points": seg0 }, { "points": seg1 }] },
+                "avoided": { "right_unprotected": 0, "narrow_m": 0, "merges": 0 },
+                "history": []
+            }))
+            .unwrap()
+        };
+        let ok_20k = take(dc_exchange_validate(din(&make_diary(10_000, 10_000))));
+        assert_eq!(ok_20k["ok"], true, "{ok_20k}");
+        let bad_20001 = take(dc_exchange_validate(din(&make_diary(10_000, 10_001))));
+        assert_eq!(bad_20001["error"]["code"], "E_SCHEMA", "{bad_20001}");
     }
 }

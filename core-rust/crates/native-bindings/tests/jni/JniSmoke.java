@@ -35,7 +35,8 @@ public final class JniSmoke {
         check("planCandidates handle 0", DcNative.planCandidates(0L, b("{}")), "E_INVALID_HANDLE");
         check("rank", DcNative.rank(b("{}")), "E_UNIMPLEMENTED");
         check("tripScore", DcNative.tripScore(b("{}")), "E_UNIMPLEMENTED");
-        check("exchangeValidate", DcNative.exchangeValidate(b("{}")), "E_UNIMPLEMENTED");
+        check("exchangeValidate empty", DcNative.exchangeValidate(b("{}")), "E_SCHEMA");
+        check("exchangeValidate valid", DcNative.exchangeValidate(b("{\"kind\":\"intent_preset\",\"schema_version\":1,\"preset_id\":\"p1\",\"name\":\"test\",\"chips\":[\"avoid_narrow\"],\"hard_soft\":{\"avoid_narrow\":\"soft\"},\"detour\":\"standard\",\"weights_permille\":{\"right_turn\":1000,\"narrow_road\":1500,\"merge\":1000}}")), "\"ok\":true");
         // large payload pass-through (≈1 MB) still round-trips as a ByteArray
         StringBuilder sb = new StringBuilder("{\"now_mono_ms\":20,\"events\":[");
         for (int i = 0; i < 20000; i++) { if (i > 0) sb.append(','); sb.append("{\"at_mono_ms\":20,\"kind\":\"low_memory\"}"); }
