@@ -131,7 +131,7 @@ engine_stuck ──search_finished{req_id}──▶ Idle
 
 ### 3.2 重複除去と 3 軸採点ルール
 - **指紋化による重複除去**: `graph_version` ＋ legs ＋ 方向付き edge 列 ＋ 部分辺始終比で指紋化し、実質同一の難所・進入方向を持つ重複候補を比較一覧から整理する。
-- **比較基準と迂回上限**: 受理された合法・完全候補の中で最小 ETA の経路を基準（`baseline_id`、その ETA を `base_eta`）とし、候補の採否は **増加秒数** で判定する（比較基準更新時は再判定）。
+- **比較基準と迂回上限**: 受理された合法・完全候補の中で最小 ETA の経路を基準（`baseline_id`、その ETA を `base_eta`。schema では `base_eta_ms`）とし、候補の採否は **増加秒数** で判定する（比較基準更新時は再判定）。
 
   ```text
   cand_eta - base_eta <= min(time_cap, base_eta * (ratio_cap - 1)) * (dt=T ? tight_factor : 1)

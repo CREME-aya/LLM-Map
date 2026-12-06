@@ -36,3 +36,15 @@
 | **`dc_tick`** | Rust コアの唯一のイベント入口。`{ now_mono_ms, fix?, events }` を受け、`{ horizon?, voice_cmds, ui_cmds, planner_cmds, next_wake_mono_ms, log }` を返す。Rust は状態を持つが IO・スレッド・時計を持たない（型定義全文の正本は [ADR-0008](../adr/0008-dc-tick-single-event-entry.md)）。 |
 | **`next_wake_mono_ms`** | `dc_tick` の出力。新しい入力がなくても出力が変わり得る最も早い単調時刻（ミリ秒、探索の監視期限を含む）で、それまでに `dc_tick` を呼ぶ。待つものがなければ null（[ADR-0008](../adr/0008-dc-tick-single-event-entry.md)）。 |
 | **属性 sidecar** | Valhalla タイル単位の固定長バイナリ属性ファイル。mmap し、タイル内有向辺インデックスで引く。manifest で `graph_version`・SHA-256 と組にし、C++ は SQLite を使わない。元タグ欠損は `unknown`、sidecar の欠落・破損はデータ不完全として扱う。バイナリ仕様の正本は `pipeline/packs/sidecar-format.md`（[02 §1](02-architecture-and-stack.md)、[03 §2](03-routing-and-two-layer-control.md)）。 |
+| **`planner_cmds` の種類** | Rust が出し Kotlin が実行する探索の指示。`start` / `cancel`（探索）、`commit`（経路を入れる。`undo_req_id?` 付き）、`cancel_commit`（経路が入る前の取り消し）、`rank`（計画の採点、`facts_refs` を要求順に）、`evaluate_offer`（回避チップ・L3 の評価、`facts_ref` と `base_facts_ref`）。[03 §3.1](03-routing-and-two-layer-control.md) |
+| **`distance_class`** | 探索の距離区分 `short` / `long`。探索前の残り ETA が 30 分未満なら `short`。比較予算と監視上限を選ぶのに使う。[03 §3.1](03-routing-and-two-layer-control.md) |
+| **`route_changed`** | 経路を入れ替えた直後の P1 の音声定型文。`reason`（`reroute` / `avoid` / `override` / `undo`）と符号付きの `delta_eta_s`。[05 §5.1](05-inference-tier-and-audio.md) |
+| **`template_id` / `params`** | `speak` が持つ定型文の ID と値（整数か列挙の文字列）。文面は Kotlin が画面と同じ文字列リソースで作る。一覧の正本は [05 §5.1](05-inference-tier-and-audio.md) |
+| **`content_ref`** | P3（歴史解説）だけが使う、歴史パックの文の参照。[05 §6.2](05-inference-tier-and-audio.md) |
+| **`history_consent`** | 歴史解説の同意を伝える `dc_tick` のイベント。既定は OFF。[05 §6.2](05-inference-tier-and-audio.md) |
+| **`save_for_later`** | 「あとで見る」一覧に保存する `ui_cmds`。`reason: interrupted / bmk`。[05 §6.2](05-inference-tier-and-audio.md) |
+| **`show_confirm` / `dismiss`** | 確認画面を出す・取り下げる `ui_cmds`。`dismiss` の理由は `expired` / `cancelled` / `route_changed` / `superseded`。[ADR-0008](../adr/0008-dc-tick-single-event-entry.md) |
+| **`route_bundle`** | `dc_route_commit` で渡す経路の本体（`legs` / `chunks` / `edges` / `maneuvers` / `history_pois`）。正本は `schema/route-bundle.schema.json`。[04 §3.1](04-maneuver-horizon-and-hmi.md) |
+| **`resume`** | `E_PANIC` のあとセッションを作り直すときに、走行中の経路を渡された版のまま読み込む入口。版を付け直さない唯一の入口。[04 §3.2](04-maneuver-horizon-and-hmi.md) |
+| **`exchange-v1`** | Android と Web で受け渡す `IntentPreset` / `TripPlan` / `DriveDiary` の JSON。[06 §4.2](06-japan-data-packs-and-web.md) |
+| **ABI のエラーコード** | `dc_*` が返す `E_SCHEMA` / `E_VERSION` / `E_STALE` / `E_REJECTED` / `E_PANIC` / `E_INVALID_HANDLE` / `E_FORBIDDEN_WHILE_DRIVING` / `E_UNIMPLEMENTED`（骨組み用、ABI 確定前に外す）。L3 の却下理由とは別。正本は `schema/common.schema.json` |
