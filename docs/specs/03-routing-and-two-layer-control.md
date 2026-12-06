@@ -282,6 +282,21 @@ level ::= "L" | "N" | "H"
 3. 通れば確認を出す。override は特定の 1 操作に結び付かないので、Horizon の `avoid_offer` ではなく **`ui_cmds: show_confirm{confirm_screen_id, override_id, expires_at_mono_ms}`** で出す（`jp=next` のように対象の操作がある場合も同じ）。確認の締切は **30 秒**（§4.2）。分かれる地点は `evaluate_offer` の時点では分からない（`CandidateFacts` は edge 列を持たない）ので、同意した後の `dc_route_commit` で求め、その時点で分かれる地点をすでに過ぎていたら経路は変えず「この時間内では回避できる経路がありません」を返す。Gate 7 で締切切れが多ければ、C++ に「最初に分かれる位置」を事実データとして足してもらう。
 4. 辞書の「はい」か `user_tap{target_id: override_id}` で同意したら `commit`。`cancel_commit`、5 秒以内の「戻して」、締切切れの `dismiss` は回避チップと同じ（§3.1）。走行中の経路変更は「同意後の `commit`」でしか起きないので、02 §2.1 #9 の「走行中は計画の候補を選べない」に例外を作らない。
 
+#### `IntentContract`（`dc_validate_override` の `contract`。案）
+Kotlin が渡してよいのは、**Kotlin だけが持っている情報** に限る。Rust の session がすでに持っている状態（走行中かどうか、今の L3 の重み）は Kotlin から上書きさせない（同じ事実を 2 か所に持たないため。Kotlin の申告で安全の判定を変えられないようにするため）。
+
+```text
+IntentContract = { schema_version: 1, intent_contract_id, route_key,
+                   profile: { right_turn_penalty_permille, narrow_road_penalty_permille,
+                              merge_penalty_permille, max_detour_ratio_permille | null } }   // §5 の profile_weights と同じ値と範囲
+```
+- `route_key` は **必須**（今の経路と違えば `STALE_REVISION`）。
+- `profile` は SQLite の L2（§5、Kotlin が持つ）の今の値。範囲外は `E_SCHEMA`。
+- **走行中かどうか** は Rust の session の判定（「走り出した」= 8 km/h 以上が 3 秒、[07 §1](07-parameters-and-poc-gates.md)）だけで決め、Kotlin からは受け取らない。`FORBIDDEN_WHILE_DRIVING` もこの判定で出す。
+- **今の L3 の重み・迂回の設定** は session の状態で、Kotlin からは受け取らない（PR #26 の暫定の `current_l3_weights` / `current_detour` はテスト用の入口に移し、wire の契約からは外す）。
+- **`through_ref`**（経由点の指定）は Phase 1 では使わない。走行中の 1 行命令コード（§4.1 の GBNF）には無く、停車中の BYOK・JSON 契約（§4.1 の例）は Phase 2 のため。Phase 2 で入れるときにこの契約に足す。
+- JSON の形の正本は `schema/intent-contract.schema.json`（作成予定）。全階層 `additionalProperties: false`。
+
 #### `dc_validate_override` の入出力（Rust C ABI v1）
 ```text
 dc_validate_override(h, { code_line, contract, utterance_id, utterance_mono_ms, ref_frame_seq, pending_offer_id? })
