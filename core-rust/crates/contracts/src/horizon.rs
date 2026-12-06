@@ -57,6 +57,38 @@ pub enum Arrow {
     Generic,
 }
 
+impl Arrow {
+    /// Canonical snake_case enum name used in JSON and `VoiceCmd::Speak.params` (04 §2, 05 §5.1).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::SlightLeft => "slight_left",
+            Self::SlightRight => "slight_right",
+            Self::SharpLeft => "sharp_left",
+            Self::SharpRight => "sharp_right",
+            Self::UTurnLeft => "u_turn_left",
+            Self::UTurnRight => "u_turn_right",
+            Self::KeepLeft => "keep_left",
+            Self::KeepRight => "keep_right",
+            Self::ForkLeft => "fork_left",
+            Self::ForkRight => "fork_right",
+            Self::MergeLeft => "merge_left",
+            Self::MergeRight => "merge_right",
+            Self::Merge => "merge",
+            Self::ExitLeft => "exit_left",
+            Self::ExitRight => "exit_right",
+            Self::Exit => "exit",
+            Self::Roundabout { .. } => "roundabout",
+            Self::FerryBoard => "ferry_board",
+            Self::FerryLeave => "ferry_leave",
+            Self::StraightDecision => "straight_decision",
+            Self::Arrive => "arrive",
+            Self::Generic => "generic",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {

@@ -455,7 +455,7 @@ mod tick {
     use super::*;
     use contracts::tick::{
         DismissReason, DistanceClass, Event, LogEvent, PlannerCmd, RankReason, SaveForLaterReason,
-        SearchPriority, TickInput, TickOutput, UiCmd, VoiceCmd, VoicePriority,
+        SearchPriority, TickInput, TickOutput, UiCmd, VoiceCmd, VoiceParamValue, VoicePriority,
     };
 
     fn rk() -> contracts::RouteKey {
@@ -932,10 +932,14 @@ mod tick {
         .map(|priority| VoiceCmd::Speak {
             token: "t1".into(),
             priority,
-            template_id: "turn".into(),
-            params: [("distance_m".to_string(), 200), ("delta_eta_ms".into(), -1)]
-                .into_iter()
-                .collect(),
+            template_id: "maneuver_prepare".into(),
+            params: [
+                ("arrow".to_string(), VoiceParamValue::enum_str("right")),
+                ("distance_m".to_string(), VoiceParamValue::int(300)),
+                ("delta_eta_s".to_string(), VoiceParamValue::int(-15)),
+            ]
+            .into_iter()
+            .collect(),
         })
         .collect();
         v.push(VoiceCmd::SpeakContent {
@@ -1065,6 +1069,10 @@ mod tick {
             serde_json::json!({"voice": "speak", "token": "t1", "priority": "p3"}),
             serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "x"}),
             serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "params": {}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"arrow": "右折です"}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"arrow": "Right"}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"arrow": ""}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"distance_m": 300.5}}),
         ] {
             assert!(!voice.is_valid(&bad), "schema should reject {bad}");
             assert!(

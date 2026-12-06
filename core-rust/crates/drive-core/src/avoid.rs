@@ -151,6 +151,17 @@ pub enum AvoidTargetKind {
     RightTurnAndNarrow,
 }
 
+impl AvoidTargetKind {
+    /// Canonical snake_case string used in `VoiceCmd::Speak.params["target_kind"]` (05 §5.1).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RightTurn => "right",
+            Self::Narrow => "narrow",
+            Self::RightTurnAndNarrow => "right_and_narrow",
+        }
+    }
+}
+
 /// Category of `m` when it is an avoid-chip target (`None` otherwise), for 04 §4.3 (b).
 pub fn target_kind(m: &Maneuver) -> Option<AvoidTargetKind> {
     let classes = classify(m);
@@ -233,6 +244,9 @@ pub struct UndoWindow {
     /// when the undo brings that route back, so its junctions are not offered again.
     pub tried_before: Vec<ManeuverId>,
     pub override_meta: Option<OverrideUndoMeta>,
+    /// Signed ETA delta (ms) recorded when the avoid / override route was committed; negated
+    /// on undo for P1 `route_changed{reason: "undo", delta_eta_s}` (05 §5.1).
+    pub committed_delta_eta_ms: i64,
 }
 
 /// The undo `commit` was issued; the original route body comes back with it (#22).
@@ -241,6 +255,7 @@ pub struct UndoReturn {
     pub undo_req_id: String,
     pub tried_before: Vec<ManeuverId>,
     pub override_meta: Option<OverrideUndoMeta>,
+    pub committed_delta_eta_ms: i64,
 }
 
 /// Where the consent stands for "戻して".

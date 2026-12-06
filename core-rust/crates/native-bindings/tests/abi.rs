@@ -897,3 +897,51 @@ fn session_new_resume_through_c_abi() {
         assert!(s_bad.is_null());
     }
 }
+
+/// P1 TBT voice guidance through C ABI (05 §5.1): `maneuver_now` emits snake_case `arrow`
+/// string param and encodes `route_revision` in `token`.
+#[test]
+fn p1_voice_guidance_through_c_abi() {
+    unsafe {
+        let bundle: Value = serde_json::from_slice(
+            &std::fs::read(schema_fixture_dir("valid").join("route-bundle.min.json")).unwrap(),
+        )
+        .unwrap();
+        let mut resumed_rk = bundle["route_key"].clone();
+        resumed_rk["route_revision"] = "5".into();
+        let cfg = serde_json::json!({
+            "resume": {
+                "route_bundle": bundle,
+                "route_key": resumed_rk,
+            }
+        });
+        let mut s = ptr::null_mut();
+        assert_eq!(
+            take(dc_session_new(
+                din(&serde_json::to_vec(&cfg).unwrap()),
+                &mut s,
+            ))["ok"],
+            true
+        );
+        // route-bundle.min.json has a Left turn at 200 m (2000 ms); fix at ~50 m is < 2 s before it,
+        // so P1 `maneuver_now` fires immediately with arrow = "left" and route_revision 5 in token!
+        let o = take(dc_tick(
+            s,
+            din(br#"{"now_mono_ms": 200, "fix": {"at_mono_ms": 200, "lat_e7": 350000000, "lon_e7": 1390005483, "acc_cm": 300}}"#),
+        ));
+        assert_eq!(o["ok"], true, "{o}");
+        let vc = o["data"]["voice_cmds"].as_array().unwrap();
+        assert_eq!(vc.len(), 1, "{o}");
+        assert_eq!(vc[0]["voice"], "speak");
+        assert_eq!(vc[0]["priority"], "p1");
+        assert_eq!(vc[0]["template_id"], "maneuver_now");
+        assert_eq!(vc[0]["params"], serde_json::json!({"arrow": "left"}));
+        let tok = vc[0]["token"].as_str().unwrap();
+        assert!(
+            tok.contains(":5:0:0:now:"),
+            "token must carry rev 5 and maneuver id: {tok}"
+        );
+
+        dc_session_free(s);
+    }
+}

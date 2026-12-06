@@ -13,6 +13,7 @@ use crate::planner::{
 };
 use crate::rank;
 use crate::route::LoadedRoute;
+use crate::voice::{RouteChangeReason, VoiceConfig, VoiceScheduler};
 use contracts::facts::{AvoidDeclineReason, AvoidOfferEvalRequest, AvoidOfferEvalResult};
 use contracts::horizon::{HorizonStatus, ManeuverHorizon, ManeuverId, UPCOMING_MAX};
 use contracts::override_types::{
@@ -262,9 +263,9 @@ impl From<ThermalStatus> for ThermalLevel {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CommitSource {
-    /// Rust emitted `planner_cmds: commit{req_id, route_key}` (reroute / avoid_chip / undo /
-    /// ad-hoc explicit_plan).
-    Issued,
+    /// Rust emitted `planner_cmds: commit{req_id, route_key}` (reroute / avoid_chip /
+    /// override / undo / ad-hoc explicit_plan).
+    Issued(RouteChangeReason),
     /// User selected an `ok` candidate of the current plan (`Plan.ok_searches`).
     PlanCandidate {
         trip_id: String,
@@ -407,7 +408,7 @@ pub struct Session {
     /// `commit{req_id, route_key}` Rust emitted and `dc_route_commit` has not settled yet
     /// (provisional req_id check, proposed to the team). Cleared when a route is loaded:
     /// every one of them was issued against the route that was current until then.
-    issued_commits: Vec<(String, RouteKey)>,
+    issued_commits: Vec<(String, RouteKey, RouteChangeReason)>,
     /// Override divergence-check and L3-weight metadata for unsettled override commits,
     /// tracked independently of the 5 s `undo` window.
     pending_override_commits: BTreeMap<String, PendingOverrideCommit>,
@@ -425,6 +426,8 @@ pub struct Session {
     is_driving: bool,
     /// P3 history commentary scheduler (05 §6.2).
     history: HistoryScheduler,
+    /// P1 maneuver guidance & P1/P2 arbitration scheduler (05 §5, 05 §5.1).
+    voice: VoiceScheduler,
     /// Latest on-route fix satisfied `lateral_cm <= lateral_tol_cm` (reset on off/low-acc/route change).
     last_fix_lateral_ok: bool,
     /// Latest on-route fix had `acc_cm <= max_acc_cm` and usable bearing (speed >= heading_min_speed_cm_s).
@@ -486,6 +489,7 @@ impl Session {
             drive_last_fix_at_mono_ms: None,
             is_driving: false,
             history: HistoryScheduler::new(history_cfg),
+            voice: VoiceScheduler::new(VoiceConfig::default()),
             last_fix_lateral_ok: false,
             last_fix_acc_and_bearing_ok: false,
             asr_targets: BTreeMap::new(),
@@ -502,6 +506,7 @@ impl Session {
                 &mut session.pending_ui,
                 &mut session.pending_log,
             );
+            session.voice.on_resume(&loaded.route_key);
             session.route = Some(loaded);
         }
         Ok(session)
@@ -659,13 +664,23 @@ impl Session {
             &mut self.pending_ui,
             &mut self.pending_log,
         );
+        if let Some(rk) = self.current_route_key.clone() {
+            self.voice.on_route_changed(
+                now,
+                &rk,
+                None,
+                &mut self.pending_voice,
+                &mut self.pending_log,
+            );
+        }
     }
 
     /// Test hook: records `commit{req_id, route_key}` as if a `dc_tick` had emitted it, so a
     /// test can replace the current route through `route_commit` without driving a search.
     #[doc(hidden)]
     pub fn issue_commit_for_test(&mut self, req_id: &str, route_key: RouteKey) {
-        self.issued_commits.push((req_id.to_owned(), route_key));
+        self.issued_commits
+            .push((req_id.to_owned(), route_key, RouteChangeReason::Reroute));
     }
 
     /// Test hook: records an `ok` plan candidate on the current plan (or a synthetic ranked
@@ -678,7 +693,7 @@ impl Session {
 
     /// `commit` req_ids Rust emitted that no `dc_route_commit` has settled yet.
     pub fn issued_commits(&self) -> impl Iterator<Item = &str> {
-        self.issued_commits.iter().map(|(r, _)| r.as_str())
+        self.issued_commits.iter().map(|(r, _, _)| r.as_str())
     }
 
     /// The avoid chip state (04 §4.3).
@@ -745,7 +760,7 @@ impl Session {
         log_what: &str,
         msg: &str,
     ) -> CoreError {
-        self.issued_commits.retain(|(r, _)| r != req_id);
+        self.issued_commits.retain(|(r, _, _)| r != req_id);
         self.pending_override_commits.remove(req_id);
         if matches!(&self.undo, UndoState::Consented(c) if c.req_id == req_id) {
             self.undo = UndoState::None;
@@ -786,15 +801,14 @@ impl Session {
     }
 
     /// Speak "この時間内では回避できる経路がありません" once (03 §4.2).
-    fn speak_override_no_route(&mut self, at: u64) {
-        let token = format!("{}-{at}", avoid::OVERRIDE_NO_ROUTE_TEMPLATE_ID);
+    fn speak_override_no_route(&mut self, _at: u64) {
+        let token = self.voice.emit_p2(
+            self.current_route_key.as_ref(),
+            avoid::OVERRIDE_NO_ROUTE_TEMPLATE_ID,
+            BTreeMap::new(),
+            &mut self.pending_voice,
+        );
         self.history.note_p2_token(&token);
-        self.pending_voice.push(VoiceCmd::Speak {
-            token,
-            priority: VoicePriority::P2,
-            template_id: avoid::OVERRIDE_NO_ROUTE_TEMPLATE_ID.to_owned(),
-            params: std::collections::BTreeMap::new(),
-        });
     }
 
     /// `dc_route_commit` guard (team decision 2026-11-25): `route_key` is the one from
@@ -826,12 +840,12 @@ impl Session {
     ) -> Result<CommitSource, CoreError> {
         self.check_route_key(route_key)?;
         if let Some(k) = route_key {
-            if self
+            if let Some((_, _, reason)) = self
                 .issued_commits
                 .iter()
-                .any(|(r, rk)| r == req_id && rk == k)
+                .find(|(r, rk, _)| r == req_id && rk == k)
             {
-                return Ok(CommitSource::Issued);
+                return Ok(CommitSource::Issued(*reason));
             }
         }
         if let Some(plan) = self.planner.plan() {
@@ -955,7 +969,7 @@ impl Session {
                     ));
                 }
                 let trip_rev_ok = match &source {
-                    CommitSource::Issued => bundle_key.trip_revision == cur.trip_revision,
+                    CommitSource::Issued(_) => bundle_key.trip_revision == cur.trip_revision,
                     CommitSource::PlanCandidate { trip_revision, .. } => {
                         bundle_key.trip_revision == *trip_revision
                             && (bundle_key.trip_revision == cur.trip_revision
@@ -1039,7 +1053,31 @@ impl Session {
             segments: loaded.segs.len() as u32,
             maneuvers: loaded.maneuvers.len() as u32,
         };
-        let undo = self.undo_window_for(&req.req_id, &loaded);
+        let old_remaining_ms = self.route.as_ref().map(|old| {
+            self.aligner
+                .progress_cm()
+                .map_or(old.eta_ms, |p| old.remaining_ms(p))
+        });
+        let route_change = match source {
+            CommitSource::Issued(reason) => {
+                let delta_eta_ms = if reason == RouteChangeReason::Undo {
+                    self.undo_return
+                        .as_ref()
+                        .filter(|r| r.undo_req_id == req.req_id)
+                        .map(|r| -r.committed_delta_eta_ms)
+                        .unwrap_or_else(|| {
+                            old_remaining_ms
+                                .map_or(0, |old| i64::from(loaded.eta_ms) - i64::from(old))
+                        })
+                } else {
+                    old_remaining_ms.map_or(0, |old| i64::from(loaded.eta_ms) - i64::from(old))
+                };
+                Some((reason, delta_eta_ms))
+            }
+            CommitSource::PlanCandidate { .. } => None,
+        };
+        let undo_delta_ms = route_change.map_or(0, |(_, d)| d);
+        let undo = self.undo_window_for(&req.req_id, &loaded, undo_delta_ms);
         let mut fx = Effects::default();
         self.planner
             .on_route_changed(now, &loaded.route_key, &mut fx);
@@ -1060,6 +1098,13 @@ impl Session {
             &loaded.history_pois,
             &mut self.pending_voice,
             &mut self.pending_ui,
+            &mut self.pending_log,
+        );
+        self.voice.on_route_changed(
+            now,
+            &loaded.route_key,
+            route_change,
+            &mut self.pending_voice,
             &mut self.pending_log,
         );
         self.route = Some(loaded);
@@ -1116,7 +1161,12 @@ impl Session {
     /// commit's, so a reroute committed against the same guard is never taken for it), the
     /// divergence point is computed once, here, from the old route and the new one and kept
     /// for "戻して". Any other commit (including the undo itself) ends the window.
-    fn undo_window_for(&self, req_id: &str, loaded: &LoadedRoute) -> UndoState {
+    fn undo_window_for(
+        &self,
+        req_id: &str,
+        loaded: &LoadedRoute,
+        committed_delta_eta_ms: i64,
+    ) -> UndoState {
         let UndoState::Consented(c) = &self.undo else {
             return UndoState::None;
         };
@@ -1138,6 +1188,7 @@ impl Session {
             ),
             tried_before: self.avoid_tried.clone(),
             override_meta: c.override_meta.clone(),
+            committed_delta_eta_ms,
         })
     }
 
@@ -1171,7 +1222,7 @@ impl Session {
         if let UndoState::Consented(c) = &self.undo {
             let req_id = c.req_id.clone();
             let offer_id = c.offer_id.clone();
-            self.issued_commits.retain(|(r, _)| *r != req_id);
+            self.issued_commits.retain(|(r, _, _)| *r != req_id);
             self.pending_override_commits.remove(&req_id);
             let mut fx = Effects::default();
             self.planner.discard_held(at, "undo", &mut fx);
@@ -1214,6 +1265,7 @@ impl Session {
             undo_req_id: req_id.clone(),
             tried_before: w.tried_before.clone(),
             override_meta: w.override_meta.clone(),
+            committed_delta_eta_ms: w.committed_delta_eta_ms,
         });
         self.undo = UndoState::None;
         Ok(req_id)
@@ -1226,15 +1278,13 @@ impl Session {
             _ => "NO_PENDING_TARGET",
         };
         log.push(log_at(at, "avoid_undo_refused", Some(code_name.to_owned())));
-        // TODO(05 §5): utterance_token encoding is provisional.
-        let token = format!("{}-{at}", avoid::UNDO_UNAVAILABLE_TEMPLATE_ID);
+        let token = self.voice.emit_p2(
+            self.current_route_key.as_ref(),
+            avoid::UNDO_UNAVAILABLE_TEMPLATE_ID,
+            BTreeMap::new(),
+            &mut self.pending_voice,
+        );
         self.history.note_p2_token(&token);
-        self.pending_voice.push(VoiceCmd::Speak {
-            token,
-            priority: VoicePriority::P2,
-            template_id: avoid::UNDO_UNAVAILABLE_TEMPLATE_ID.to_owned(),
-            params: std::collections::BTreeMap::new(),
-        });
     }
 
     /// `dc_plan_candidates` body (team decision 2026-11-25): fixes the plan's distance
@@ -1473,9 +1523,11 @@ impl Session {
                     );
                 }
                 EventBody::TtsDone { token } => {
+                    self.voice.on_tts_finished(&token);
                     self.history.on_tts_done(at, &token, &mut extra_log);
                 }
                 EventBody::TtsStopped { token } => {
+                    self.voice.on_tts_finished(&token);
                     self.history.on_tts_stopped(at, &token, &mut extra_log);
                 }
                 EventBody::CallState { active } => {
@@ -1528,25 +1580,88 @@ impl Session {
         self.override_step(now, &mut fx, &mut extra_log);
         self.avoid_step(now, &mut fx, &mut extra_log);
         let horizon = self.next_horizon(now);
-        self.history_step(now, &mut tick_voice, &mut fx.ui_cmds, &mut extra_log);
-        self.finish_with_horizon(now, horizon, fx, tick_voice, extra_log)
+        let mut p1_voice = Vec::new();
+        self.voice_step(now, &mut p1_voice, &mut extra_log);
+        let has_maneuver_p1_speak = p1_voice
+            .iter()
+            .any(|c| matches!(c.priority(), Some(VoicePriority::P0 | VoicePriority::P1)));
+        let mut preempt_stops = Vec::new();
+        if has_maneuver_p1_speak {
+            self.voice.preempt_p2_for_p1(
+                now,
+                &mut self.pending_voice,
+                &mut preempt_stops,
+                &mut extra_log,
+            );
+        }
+        let mut p3_voice = Vec::new();
+        self.history_step(
+            now,
+            &p1_voice,
+            &tick_voice,
+            &mut p3_voice,
+            &mut fx.ui_cmds,
+            &mut extra_log,
+        );
+        // Strict voice output ordering: every `Stop` before any `Speak` / `SpeakContent`,
+        // so Kotlin silences preempted P2/P3 or old-revision speech before starting P1.
+        let pending_voice = std::mem::take(&mut self.pending_voice);
+        let mut ordered_voice = Vec::new();
+        for cmd in pending_voice
+            .iter()
+            .chain(tick_voice.iter())
+            .chain(preempt_stops.iter())
+            .chain(p1_voice.iter())
+            .chain(p3_voice.iter())
+        {
+            if matches!(cmd, VoiceCmd::Stop { .. }) {
+                ordered_voice.push(cmd.clone());
+            }
+        }
+        for cmd in pending_voice
+            .into_iter()
+            .chain(p1_voice)
+            .chain(tick_voice)
+            .chain(p3_voice)
+        {
+            if !matches!(cmd, VoiceCmd::Stop { .. }) {
+                ordered_voice.push(cmd);
+            }
+        }
+        self.finish_with_horizon(now, horizon, fx, ordered_voice, extra_log)
+    }
+
+    fn voice_step(&mut self, now: u64, p1_voice: &mut Vec<VoiceCmd>, log: &mut Vec<LogEvent>) {
+        let sampled = self.last_fix_at.unwrap_or(now);
+        self.voice.step(
+            now,
+            self.route.as_ref(),
+            self.frames.last(),
+            sampled,
+            p1_voice,
+            log,
+        );
     }
 
     fn history_step(
         &mut self,
         now: u64,
-        tick_voice: &mut Vec<VoiceCmd>,
+        p1_voice: &[VoiceCmd],
+        tick_voice: &[VoiceCmd],
+        p3_voice: &mut Vec<VoiceCmd>,
         ui_cmds: &mut Vec<UiCmd>,
         log: &mut Vec<LogEvent>,
     ) {
         let has_p0_or_p1_speak = self
             .pending_voice
             .iter()
+            .chain(p1_voice.iter())
             .chain(tick_voice.iter())
             .any(|c| matches!(c.priority(), Some(VoicePriority::P0 | VoicePriority::P1)));
         let has_any_other_speak = self
             .pending_voice
             .iter()
+            .chain(p1_voice.iter())
             .chain(tick_voice.iter())
             .any(|c| matches!(c, VoiceCmd::Speak { .. }));
         let status = self.horizon_status(now);
@@ -1566,7 +1681,7 @@ impl Session {
             has_p0_or_p1_speak,
             has_any_other_speak,
         };
-        self.history.step(&ctx, tick_voice, ui_cmds, log);
+        self.history.step(&ctx, p3_voice, ui_cmds, log);
     }
 
     /// The avoid-chip search `req_id` ended: a usable `ok` with both `facts_ref` and
@@ -1849,7 +1964,7 @@ impl Session {
             if !self.pending_override_commits.is_empty() {
                 let pending = std::mem::take(&mut self.pending_override_commits);
                 for (req_id, p) in pending {
-                    self.issued_commits.retain(|(r, _)| r != &req_id);
+                    self.issued_commits.retain(|(r, _, _)| r != &req_id);
                     if matches!(&self.undo, UndoState::Consented(c) if c.req_id == req_id) {
                         self.undo = UndoState::None;
                     }
@@ -2502,6 +2617,9 @@ impl Session {
         ui_cmds.extend(fx.ui_cmds);
         let mut voice_cmds = std::mem::take(&mut self.pending_voice);
         voice_cmds.extend(tick_voice);
+        if !voice_cmds.is_empty() {
+            self.voice.mark_all_dispatched();
+        }
         let mut planner_cmds = std::mem::take(&mut self.pending_planner);
         planner_cmds.extend(fx.planner_cmds);
         // In order: a consent and its cancel in the same output leave nothing waiting.
@@ -2509,11 +2627,25 @@ impl Session {
             match c {
                 PlannerCmd::Commit {
                     req_id, route_key, ..
-                } => self
-                    .issued_commits
-                    .push((req_id.clone(), route_key.clone())),
+                } => {
+                    let reason = if self
+                        .undo_return
+                        .as_ref()
+                        .is_some_and(|u| u.undo_req_id == *req_id)
+                    {
+                        RouteChangeReason::Undo
+                    } else if self.pending_override_commits.contains_key(req_id) {
+                        RouteChangeReason::Override
+                    } else if matches!(&self.undo, UndoState::Consented(c) if c.req_id == *req_id) {
+                        RouteChangeReason::Avoid
+                    } else {
+                        RouteChangeReason::Reroute
+                    };
+                    self.issued_commits
+                        .push((req_id.clone(), route_key.clone(), reason));
+                }
                 PlannerCmd::CancelCommit { req_id } => {
-                    self.issued_commits.retain(|(r, _)| r != req_id);
+                    self.issued_commits.retain(|(r, _, _)| r != req_id);
                     self.pending_override_commits.remove(req_id);
                 }
                 _ => {}
@@ -2537,6 +2669,7 @@ impl Session {
             self.frames.last_ref_expires_at(),
             self.frames.window_expires_at(),
             self.history.next_wake(now),
+            self.voice.next_wake(now),
         ]
         .into_iter()
         .flatten()

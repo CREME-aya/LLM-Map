@@ -376,8 +376,8 @@ fn waits_inside_complex_window_and_speaks_after() {
     let w0 = h0.next_complex_window.unwrap();
     assert!(100_000 >= w0.start_monotonic_ms);
     assert!(
-        out0.voice_cmds.is_empty(),
-        "must wait inside complex window"
+        speaks_content(&out0).is_empty(),
+        "must wait inside complex window (P1 maneuver_prepare may still fire)"
     );
     assert!(matches!(
         s.history_poi_state("castle"),
@@ -425,11 +425,33 @@ fn selects_summary_when_short_does_not_fit() {
     b.legs[0].maneuvers.push(arrive);
 
     let (mut s, _) = session_with(SessionConfig::default(), &b);
-    let out = tick(
+    // Tick 0 at x = 152_000 (24 s before turn) fires P1 `maneuver_prepare` first, so P3 waits
+    // in Pending until P1 finishes; once P1 completes, available ≈ 10,200 ms picks `summary`.
+    let out0 = tick(
         &mut s,
         10_000,
         Some(fix_at(10_000, 152_000)),
         vec![consent_ev(10_000, true)],
+    );
+    assert!(speaks_content(&out0).is_empty());
+    let p1_tok = out0
+        .voice_cmds
+        .iter()
+        .find_map(|c| match c {
+            VoiceCmd::Speak {
+                token, template_id, ..
+            } if template_id == "maneuver_prepare" => Some(token.clone()),
+            _ => None,
+        })
+        .expect("P1 maneuver_prepare should fire at 24 s <= 30 s");
+    let out = tick(
+        &mut s,
+        10_100,
+        None,
+        vec![Event {
+            at_mono_ms: 10_100,
+            body: EventBody::TtsDone { token: p1_tok },
+        }],
     );
     let sp = speaks_content(&out);
     assert_eq!(sp.len(), 1);
@@ -460,7 +482,7 @@ fn waits_when_neither_short_nor_summary_fits() {
         Some(fix_at(10_000, 164_000)),
         vec![consent_ev(10_000, true)],
     );
-    assert!(out.voice_cmds.is_empty());
+    assert!(speaks_content(&out).is_empty());
     assert!(matches!(
         s.history_poi_state("castle"),
         Some(PoiState::Pending {
@@ -483,21 +505,42 @@ fn p1_deadline_interrupts_speaking_and_saves_for_later() {
     b.legs[0].maneuvers.push(arrive);
 
     let (mut s, _) = session_with(SessionConfig::default(), &b);
-    let out0 = tick(
+    // Tick 0 at x = 140_000 (30 s before turn) emits P1 `maneuver_prepare`; once it finishes,
+    // P3 starts speaking (available ≈ 16 s -> short fits), then gets interrupted by `maneuver_now`.
+    let out_prep = tick(
         &mut s,
         10_000,
         Some(fix_at(10_000, 140_000)),
         vec![consent_ev(10_000, true)],
     );
-    let tok = speaks_content(&out0)[0].0.to_owned();
-    let p1_dl = out0
+    let p1_prep_tok = out_prep
+        .voice_cmds
+        .iter()
+        .find_map(|c| match c {
+            VoiceCmd::Speak {
+                token, template_id, ..
+            } if template_id == "maneuver_prepare" => Some(token.clone()),
+            _ => None,
+        })
+        .expect("P1 maneuver_prepare fires at 30 s");
+    let p1_dl = out_prep
         .horizon
         .as_ref()
         .unwrap()
         .next_p1_deadline_monotonic_ms
         .unwrap();
     assert_eq!(p1_dl, 32_000);
-    // next_wake includes p1_dl (or earlier stale_at)
+    let out0 = tick(
+        &mut s,
+        10_100,
+        None,
+        vec![Event {
+            at_mono_ms: 10_100,
+            body: EventBody::TtsDone { token: p1_prep_tok },
+        }],
+    );
+    let tok = speaks_content(&out0)[0].0.to_owned();
+    // next_wake includes p1_dl (or earlier stale_at / maneuver_now)
     assert!(out0.next_wake_mono_ms.is_some());
 
     // Vehicle accelerates and reaches x = 185_000 (7.5 s before turn -> P1 deadline <= now!) while still Speaking
@@ -746,9 +789,16 @@ fn route_change_preserves_consent_spoken_pois_and_interval() {
     assert!(s.history_consent());
     assert!(s.history_has_spoken("castle"));
 
-    // Enter castle corridor on route 2 -> must NOT speak castle again
+    // Enter castle corridor on route 2 -> must NOT speak castle again (P1 route_changed fires)
     let out_castle = tick(&mut s, 290_000, Some(fix_at(290_000, 150_000)), vec![]);
-    assert!(out_castle.voice_cmds.is_empty());
+    assert!(speaks_content(&out_castle).is_empty());
+    assert!(out_castle.voice_cmds.iter().any(|c| matches!(
+        c,
+        VoiceCmd::Speak {
+            template_id,
+            ..
+        } if template_id == "route_changed"
+    )));
 
     // Enter shrine corridor at t = 300_000 (< 310_000, 5 min from 10_000) -> must wait!
     let out_shrine_wait = tick(&mut s, 300_000, Some(fix_at(300_000, 350_000)), vec![]);

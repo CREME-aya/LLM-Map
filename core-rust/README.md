@@ -103,8 +103,8 @@ Unknown fields are rejected with `E_SCHEMA` wherever the schema says `additional
 (TickInput, Fix, every Event kind, PlannerCmd, VoiceCmd, UiCmd, TickOutput, LogEvent) and in the schema-less
 `dc_validate_override` request and `dc_session_new` config.
 
-`voice_cmds` / `ui_cmds` (emitted for avoid-chip `dismiss` / `undo_unavailable` and P3 history commentary / L3 `BMK`; P0/P1 TBT voice scheduling and override confirm screens not wired yet) hold only what docs v1.2 name:
-- `voice_cmds`: `speak{token, priority: p0|p1|p2|p3, template_id, params{name: integer}}` |
+`voice_cmds` / `ui_cmds` (emitted for P1 TBT guidance `maneuver_prepare` / `maneuver_now` / `arrive` / `route_changed`, avoid-chip `dismiss` / `undo_unavailable`, L3 `show_confirm` / `override_no_route`, and P3 history commentary / L3 `BMK`) hold only what docs v1.2 name:
+- `voice_cmds`: `speak{token, priority: p0|p1|p2|p3, template_id, params{name: integer | snake_case enum}}` |
   `speak{token, priority: p3, content_ref}` (P3-only, enforced by schema and Rust types; 05 §6.2, ADR-0008) |
   `stop{token}` (05 §5; no raw text crosses the boundary, Kotlin renders templates / history pack entries).
 - `ui_cmds`: `show_confirm{confirm_screen_id, override_id, expires_at_mono_ms}` (05 §3.2, ADR-0007) |
