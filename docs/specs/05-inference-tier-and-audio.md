@@ -103,14 +103,14 @@
 - **ASR ログ**: ログに発話の生文字列は残さず、`text_class`（`dict` / `natural`）と辞書 ID のみを記録する（原文は評価ハーネスで明示的に有効化したときのみ）。
 
 ### 5.1 定型文の一覧（`template_id`。案・暫定）
-Rust の `speak` は文面を持たず、`template_id` と整数の `params` だけを出す。Kotlin は **画面と同じ文字列リソース** で文にする（[ADR-0008](../adr/0008-dc-tick-single-event-entry.md)）。ここが `template_id` と `params` の正本で、Rust はここにない `template_id` を出さない。
+Rust の `speak` は文面を持たず、`template_id` と `params` だけを出す。`params` の値は **整数か、schema で決めた列挙の文字列（snake_case）** に限る（列挙を番号で渡すと、並び順を変えたときに Kotlin と Rust で意味がずれるため）。時間の差は **符号付き** の秒（`delta_eta_s`。経路が短くなれば負）。Kotlin は **画面と同じ文字列リソース** で文にする（[ADR-0008](../adr/0008-dc-tick-single-event-entry.md)）。ここが `template_id` と `params` の正本で、Rust はここにない `template_id` を出さない。
 
-| `template_id` | 優先度 | 出す時機 | `params`（すべて整数） | 文の例 |
+| `template_id` | 優先度 | 出す時機 | `params` | 文の例 |
 |---|---|---|---|---|
-| `maneuver_prepare` | P1 | 1 つ先の操作の「準備」時刻（一般道 30 秒 / 高速 60 秒前、`eta_range.typical`、[04 §4.1](04-maneuver-horizon-and-hmi.md)） | `arrow`（`Arrow` の番号）、`distance_m`（§4.1 の丸め）、`then_arrow?`・`then_distance_m?`（同じ `group_id` の次の操作があるとき） | 「約 300 m 先、右方向です。そのすぐ先 80 m を左です」 |
-| `maneuver_now` | P1 | 「まもなく」時刻（一般道 8 秒 / 高速 20 秒前） | `arrow`、`then_arrow?` | 「まもなく右方向です」 |
+| `maneuver_prepare` | P1 | 1 つ先の操作の「準備」時刻（一般道 30 秒 / 高速 60 秒前、`eta_range.typical`、[04 §4.1](04-maneuver-horizon-and-hmi.md)） | `arrow`（`Arrow` の列挙の文字列、例 `right`）、`distance_m`（§4.1 の丸め）、`then_arrow?`・`then_distance_m?`（同じ `group_id` の次の操作があるとき） | 「約 300 m 先、右方向です。そのすぐ先 80 m を左です」 |
+| `maneuver_now` | P1 | 「まもなく」時刻（一般道 8 秒 / 高速 20 秒前）。**`eta_range.earliest` で判定** する（早く着く側に外れても遅れないため。`maneuver_prepare` は `typical`） | `arrow`、`then_arrow?` | 「まもなく右方向です」 |
 | `arrive` | P1 | 目的地の操作の「まもなく」時刻 | なし | 「まもなく目的地です」 |
-| `reroute_done` | P1 | 逸脱再探索の結果を `commit` した直後 | `eta_delta_s`（元の残り時間との差） | 「新しい経路で案内します」 |
+| `route_changed` | P1 | 経路を入れ替えた直後（`dc_route_commit` の成功） | `reason`（`reroute` / `avoid` / `override` / `undo`）、`delta_eta_s`（元の残り時間との差、符号付き） | 「新しい経路で案内します」「元の道に戻しました」 |
 | `avoid_chip` | P2 | 回避チップを出したあと、分岐の約 60 秒前に 1 回（1 走行最大 5 回、[04 §4.3](04-maneuver-horizon-and-hmi.md)） | `delta_eta_s`、`target_kind`（`right` / `narrow` / `right_and_narrow`） | 「この先の信号のない右折を避ける道があります。2 分増えます」 |
 | `override_confirm` | P2 | L3 の経路変更の確認（`show_confirm`）を出したとき（[03 §4.2](03-routing-and-two-layer-control.md)） | `delta_eta_s` | 「右折の少ない道があります。2 分増えます。変えますか」 |
 | `override_no_route` | P2 | L3 の経路変更で、上限内に良い経路がない・分岐を過ぎていた | なし | 「この時間内では回避できる経路がありません」 |
