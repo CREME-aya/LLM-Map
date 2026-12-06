@@ -260,7 +260,7 @@ level ::= "L" | "N" | "H"
 |---|---|
 | `SYNTAX` | 文法・解析の失敗 |
 | `UNKNOWN_REF` | 参照先が見つからない（例: `jp=next` で該当難所なし） |
-| `STALE_REVISION` | `route_key`（`trip_id` / `trip_revision` / `route_revision`）が今の経路と違う（いつでも）。`ref_frame_seq` で古さを判定するのは **`jp` を指定していて、指している `refs` の中身が `ref_frame_seq` の時点から変わったときだけ**（`frame_seq` は Horizon が少し変わるだけで進むため、重みだけの命令は `frame_seq` では却下しない） |
+| `STALE_REVISION` | `route_key`（`trip_id` / `trip_revision` / `route_revision` / `graph_version` の **4 項目すべて**）が今の経路と違う（いつでも）。`ref_frame_seq` で古さを判定するのは **`jp` を指定していて、指している `refs` の中身が `ref_frame_seq` の時点から変わったときだけ**（`frame_seq` は Horizon が少し変わるだけで進むため、重みだけの命令は `frame_seq` では却下しない） |
 | `EXPIRED` | `now_mono_ms > utterance_mono_ms + 30 s`（期限切れ）、および `jp=next` の対象難所が締切済み |
 | `FORBIDDEN_WHILE_DRIVING` | 走行中の `through_ref` 指定・目的地変更 |
 | `NO_EFFECT` | 3 軸とも展開後の重みが今の重み（L2 × 今の L3）と同じで、`jp` も `dt` も指定されていない |
@@ -290,13 +290,14 @@ IntentContract = { schema_version: 1, intent_contract_id, route_key,
                    profile: { right_turn_penalty_permille, narrow_road_penalty_permille,
                               merge_penalty_permille, max_detour_ratio_permille | null } }   // §5 の profile_weights と同じ値と範囲
 ```
-- `route_key` は **必須**（今の経路と違えば `STALE_REVISION`）。
+- `route_key` は **必須**（`graph_version` を含む 4 項目すべてで今の経路と比べ、1 つでも違えば `STALE_REVISION`）。
+- 計画がない（走行中の L3 など）ときの `PersonalRoutingOverride.plan_request_id` は `"drive"`（暫定）。
 - `profile` は SQLite の L2（§5、Kotlin が持つ）の今の値。範囲外は `E_SCHEMA`。
 - **走行中かどうか** は Rust の session の判定（「走り出した」= 8 km/h 以上が 3 秒、[07 §1](07-parameters-and-poc-gates.md)）だけで決め、Kotlin からは受け取らない。`FORBIDDEN_WHILE_DRIVING` もこの判定で出す。
 - **今の L3 の重み・迂回の設定** は session の状態で、Kotlin からは受け取らない（PR #26 の暫定の `current_l3_weights` / `current_detour` はテスト用の入口に移し、wire の契約からは外す）。
 - **`through_ref`**（経由点の指定）は Phase 1 では使わない。走行中の 1 行命令コード（§4.1 の GBNF）には無く、停車中の BYOK・JSON 契約（§4.1 の例）は Phase 2 のため。Phase 2 で入れるときにこの契約に足す。
 - そのため Phase 1 では、却下理由の `FORBIDDEN_WHILE_DRIVING`（L3 の `Rejected.code`）を返す場面は無い（`through_ref` も目的地の変更も 1 行命令コードに無いため）。却下理由の列挙には残し、Phase 2 で使う。ABI のエラーコード `E_FORBIDDEN_WHILE_DRIVING`（走行中に計画の候補を `commit` しようとしたとき、02 §2.1 #9）とは別のもの。
-- JSON の形の正本は `schema/intent-contract.schema.json`（作成予定）。全階層 `additionalProperties: false`。
+- JSON の形の正本は `schema/intent-contract.schema.json`。全階層 `additionalProperties: false`。
 
 #### `dc_validate_override` の入出力（Rust C ABI v1）
 ```text
