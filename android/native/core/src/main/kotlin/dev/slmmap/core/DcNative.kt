@@ -10,9 +10,8 @@ package dev.slmmap.core
 //
 // TODO(android): package name `dev.slmmap.core` is provisional; renaming it requires renaming
 //                the Java_dev_slmmap_core_DcNative_* symbols in jni.rs.
-// TODO(android): NOT COMPILED — no Gradle / Android SDK / NDK on the dev machine yet.
-//                Host check of the same JNI signatures: core-rust/scripts/host-smoke.sh
-//                (Java stand-in tests/jni/dev/slmmap/core/DcNative.java).
+// Compiled and tested on JVM via Gradle (android/native/core); JNI symbols are host-checked
+// by core-rust/scripts/host-smoke.sh (Java stand-in tests/jni/dev/slmmap/core/DcNative.java).
 // TODO(gate1): put the JNI transfer timing (300 ms investigation threshold) around these calls.
 object DcNative {
     init {
