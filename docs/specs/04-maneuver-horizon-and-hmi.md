@@ -165,7 +165,7 @@ Rust は IO・スレッド・時計を持たない（[ADR-0008](../adr/0008-dc-t
   - `planner_cmds`: `start` は探索スレッドに渡す（同時に 1 本。Rust がそう出すので、Kotlin 側では並べ替えない）。`cancel` は割り込みフラグを立てる。戻ったら必ず `search_finished` を 1 回、受信箱に入れる。`commit` は保持している経路本体で `dc_route_commit`（成功したら、返された `route_key`（Rust が付けた版）で手元のキーを置き換える。`E_STALE` なら保持している本体を捨てる）、`cancel_commit` は保持している本体を捨てる、`rank` は `dc_rank`、`evaluate_offer` は `dc_avoid_offer_eval` を、それぞれ actor 上で呼ぶ。
 - **Kotlin が持つもの**: `req_id` ごとの経路本体と `CandidateFacts`。捨てるのは、その探索の結果が使われなかったと分かったとき（`discarded_late` / `discarded_after_stuck` などのログ、計画の終了、`commit` の完了）。「戻して」用の直前の経路本体は 5 秒間だけ持つ（[03 §3.1](03-routing-and-two-layer-control.md)）。
 - **エラーの扱い**: `E_STALE` / `E_SCHEMA` / `E_FORBIDDEN_WHILE_DRIVING` はログに残し、画面と音声は Rust の出力に従う（Kotlin が独自に経路を変えない）。**`E_PANIC`** を返したセッションはその後使わない。Kotlin はすべての音声を止めてから作り直す：
-  - `dc_session_new` に任意の `resume{route_bundle, route_key}` を渡し、走行中の経路を **渡された版のまま** 読み込む（版を上げると画面の操作 ID が変わるため。`resume` は版を付け直さない唯一の入口）。位置合わせは `uncertain` から始める。
+  - `dc_session_new` に任意の `resume{route_bundle, route_key}` を渡し、走行中の経路を **渡された版のまま** 読み込む（版を上げると画面の操作 ID が変わるため。`resume` は版を付け直さない唯一の入口）。`route_bundle` は、C++ から受け取ったままの本体（`route_revision: "0"`）でも、Rust が版を付けたあとの本体（`route_revision` が `resume.route_key` と同じ）でも受け付ける。作り直したあとの通常の `dc_route_commit` は、引き継いだ版 + 1 を付ける。位置合わせは `uncertain` から始める。
   - 作り直した直後に、同意（`history_consent`）・通話・音声フォーカス・熱の **今の状態** をイベントとして一度送り直す。
   - 引き継がないもの：P3 で話した記録、回避チップを試した交差点、保留中の結果。同じ POI をもう一度話すことがあり得るが PoC では許し、件数を Gate 7 で記録する。
   - 2 回続けて `E_PANIC` になったら作り直しをやめ、停車したときに「Google Maps で開く」を出す（[07 §2.6](07-parameters-and-poc-gates.md) の Gate 0 と同じ退路）。
