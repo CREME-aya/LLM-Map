@@ -295,6 +295,7 @@ IntentContract = { schema_version: 1, intent_contract_id, route_key,
 - **走行中かどうか** は Rust の session の判定（「走り出した」= 8 km/h 以上が 3 秒、[07 §1](07-parameters-and-poc-gates.md)）だけで決め、Kotlin からは受け取らない。`FORBIDDEN_WHILE_DRIVING` もこの判定で出す。
 - **今の L3 の重み・迂回の設定** は session の状態で、Kotlin からは受け取らない（PR #26 の暫定の `current_l3_weights` / `current_detour` はテスト用の入口に移し、wire の契約からは外す）。
 - **`through_ref`**（経由点の指定）は Phase 1 では使わない。走行中の 1 行命令コード（§4.1 の GBNF）には無く、停車中の BYOK・JSON 契約（§4.1 の例）は Phase 2 のため。Phase 2 で入れるときにこの契約に足す。
+- そのため Phase 1 では、却下理由の `FORBIDDEN_WHILE_DRIVING`（L3 の `Rejected.code`）を返す場面は無い（`through_ref` も目的地の変更も 1 行命令コードに無いため）。却下理由の列挙には残し、Phase 2 で使う。ABI のエラーコード `E_FORBIDDEN_WHILE_DRIVING`（走行中に計画の候補を `commit` しようとしたとき、02 §2.1 #9）とは別のもの。
 - JSON の形の正本は `schema/intent-contract.schema.json`（作成予定）。全階層 `additionalProperties: false`。
 
 #### `dc_validate_override` の入出力（Rust C ABI v1）
