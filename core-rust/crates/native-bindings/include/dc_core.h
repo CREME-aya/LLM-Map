@@ -60,7 +60,12 @@ typedef struct dc_session dc_session;
           * out: RouteComparison {baseline_id, base_eta_ms, ranked[], dropped[]}
           *      display holds raw unweighted 3-axis figures (ETA unmodified). Malformed / out-of-range -> E_SCHEMA. */
 /* 7  */ dc_out   dc_validate_override(dc_session* s, dc_in req_json);
-         /* req: {code_line, contract, utterance_id (required), utterance_mono_ms, ref_frame_seq, pending_offer_id?}
+         /* req: {code_line, contract: IntentContract, utterance_id (required), utterance_mono_ms, ref_frame_seq, pending_offer_id?}
+          *      contract follows schema/intent-contract.schema.json (03 §4.2):
+          *      {schema_version: 1, intent_contract_id, route_key (required; mismatch -> STALE_REVISION),
+          *       profile: {right_turn_penalty_permille, narrow_road_penalty_permille, merge_penalty_permille (250..=4000),
+          *                 max_detour_ratio_permille (1000..=1350 | null)}}; additionalProperties:false on every level.
+          *      through_ref and session-owned fields (is_driving / current_l3_weights / current_detour) -> E_SCHEMA.
           * -> {"result":"applied", override_id, override, review_proposal?, route_key, expires_at_mono_ms}
           *  | {"result":"rejected", code: SYNTAX|UNKNOWN_REF|STALE_REVISION|EXPIRED
           *                               |FORBIDDEN_WHILE_DRIVING|NO_EFFECT|NO_PENDING_TARGET}

@@ -3,8 +3,33 @@ use contracts::ErrorCode;
 use drive_core::session::ThermalLevel;
 use drive_core::{Session, SessionConfig};
 
+fn sample_contract() -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "intent_contract_id": "ic-1",
+        "route_key": {
+            "trip_id": "t1",
+            "trip_revision": "1",
+            "route_revision": "1",
+            "graph_version": "g1"
+        },
+        "profile": {
+            "right_turn_penalty_permille": 1000,
+            "narrow_road_penalty_permille": 1000,
+            "merge_penalty_permille": 1000,
+            "max_detour_ratio_permille": null
+        }
+    })
+}
+
 fn req(code_line: &str, pending: Option<&str>) -> ValidateOverrideRequest {
-    let mut v = serde_json::json!({"code_line":code_line,"contract":{},"utterance_id":"u1","utterance_mono_ms":100,"ref_frame_seq":3});
+    let mut v = serde_json::json!({
+        "code_line": code_line,
+        "contract": sample_contract(),
+        "utterance_id": "u1",
+        "utterance_mono_ms": 100,
+        "ref_frame_seq": 3
+    });
     if let Some(p) = pending {
         v["pending_offer_id"] = p.into();
     }
@@ -60,7 +85,13 @@ fn validate_override_skeleton_rules() {
 
 #[test]
 fn utterance_id_is_required_and_mono_ms_is_a_number() {
-    let ok = serde_json::json!({"code_line":"YES","contract":{},"utterance_id":"u1","utterance_mono_ms":100,"ref_frame_seq":3});
+    let ok = serde_json::json!({
+        "code_line": "YES",
+        "contract": sample_contract(),
+        "utterance_id": "u1",
+        "utterance_mono_ms": 100,
+        "ref_frame_seq": 3
+    });
     assert!(serde_json::from_value::<ValidateOverrideRequest>(ok.clone()).is_ok());
     let mut no_id = ok.clone();
     no_id.as_object_mut().unwrap().remove("utterance_id");

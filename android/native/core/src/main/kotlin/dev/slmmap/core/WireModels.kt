@@ -20,7 +20,8 @@ import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 
 /**
- * Pure-JVM wire models matching `schema/common.schema.json` and `schema/tick.schema.json`.
+ * Pure-JVM wire models matching `schema/common.schema.json`, `schema/tick.schema.json`,
+ * and `schema/intent-contract.schema.json`.
  *
  * Conventions (docs 02 §2.1, 04 §2, ADR-0008):
  * - Monotonic timestamps (`*_mono_ms`) are JSON integers (`Long`).
@@ -33,6 +34,91 @@ data class RouteKey(
     val routeRevision: String,
     val graphVersion: String,
 )
+
+/**
+ * L2 `profile_weights` snapshot passed inside [IntentContract] (docs 03 §4.2 / §5,
+ * `schema/intent-contract.schema.json`).
+ */
+data class IntentProfile(
+    val rightTurnPenaltyPermille: Int = DEFAULT_PENALTY_PERMILLE,
+    val narrowRoadPenaltyPermille: Int = DEFAULT_PENALTY_PERMILLE,
+    val mergePenaltyPermille: Int = DEFAULT_PENALTY_PERMILLE,
+    val maxDetourRatioPermille: Int? = null,
+) {
+    init {
+        require(rightTurnPenaltyPermille in PENALTY_PERMILLE_MIN..PENALTY_PERMILLE_MAX) {
+            "rightTurnPenaltyPermille out of range ($PENALTY_PERMILLE_MIN..$PENALTY_PERMILLE_MAX): $rightTurnPenaltyPermille"
+        }
+        require(narrowRoadPenaltyPermille in PENALTY_PERMILLE_MIN..PENALTY_PERMILLE_MAX) {
+            "narrowRoadPenaltyPermille out of range ($PENALTY_PERMILLE_MIN..$PENALTY_PERMILLE_MAX): $narrowRoadPenaltyPermille"
+        }
+        require(mergePenaltyPermille in PENALTY_PERMILLE_MIN..PENALTY_PERMILLE_MAX) {
+            "mergePenaltyPermille out of range ($PENALTY_PERMILLE_MIN..$PENALTY_PERMILLE_MAX): $mergePenaltyPermille"
+        }
+        if (maxDetourRatioPermille != null) {
+            require(maxDetourRatioPermille in MAX_DETOUR_RATIO_PERMILLE_MIN..MAX_DETOUR_RATIO_PERMILLE_MAX) {
+                "maxDetourRatioPermille out of range ($MAX_DETOUR_RATIO_PERMILLE_MIN..$MAX_DETOUR_RATIO_PERMILLE_MAX): $maxDetourRatioPermille"
+            }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_PENALTY_PERMILLE: Int = 1_000
+        const val PENALTY_PERMILLE_MIN: Int = 250
+        const val PENALTY_PERMILLE_MAX: Int = 4_000
+        const val MAX_DETOUR_RATIO_PERMILLE_MIN: Int = 1_000
+        const val MAX_DETOUR_RATIO_PERMILLE_MAX: Int = 1_350
+    }
+}
+
+/**
+ * Contract passed by Kotlin into `dc_validate_override` (docs 03 §4.2,
+ * `schema/intent-contract.schema.json`).
+ *
+ * Carries only what Kotlin owns (SQLite L2 [profile] and observed [routeKey]).
+ * Driving state, active L3 weights, active detour, and Phase 2 `through_ref` are excluded.
+ */
+data class IntentContract(
+    val intentContractId: String,
+    val routeKey: RouteKey,
+    val profile: IntentProfile = IntentProfile(),
+    val schemaVersion: Int = SCHEMA_VERSION,
+) {
+    init {
+        require(schemaVersion == SCHEMA_VERSION) { "Unsupported IntentContract schemaVersion: $schemaVersion" }
+        require(intentContractId.isNotEmpty()) { "intentContractId must not be empty" }
+        require(routeKey.tripId.isNotEmpty()) { "routeKey.tripId must not be empty" }
+        require(routeKey.graphVersion.isNotEmpty()) { "routeKey.graphVersion must not be empty" }
+        require(isValidU64Str(routeKey.tripRevision)) { "routeKey.tripRevision invalid U64Str: ${routeKey.tripRevision}" }
+        require(isValidU64Str(routeKey.routeRevision)) { "routeKey.routeRevision invalid U64Str: ${routeKey.routeRevision}" }
+    }
+
+    companion object {
+        const val SCHEMA_VERSION: Int = 1
+        private val U64_STR_REGEX = Regex("^(0|[1-9][0-9]{0,19})$")
+
+        internal fun isValidU64Str(value: String): Boolean =
+            U64_STR_REGEX.matches(value) && value.toULongOrNull() != null
+    }
+}
+
+/**
+ * Request for `dc_validate_override` (docs 02 §2.1 #7, 03 §4.2).
+ */
+data class ValidateOverrideRequest(
+    val codeLine: String,
+    val contract: IntentContract,
+    val utteranceId: String,
+    val utteranceMonoMs: Long,
+    val refFrameSeq: Long,
+    val pendingOfferId: String? = null,
+) {
+    init {
+        require(utteranceId.isNotEmpty()) { "utteranceId must not be empty" }
+        require(utteranceMonoMs >= 0L) { "utteranceMonoMs must be >= 0: $utteranceMonoMs" }
+        require(refFrameSeq >= 0L) { "refFrameSeq must be >= 0: $refFrameSeq" }
+    }
+}
 
 /**
  * Integer-only GNSS fix (docs 04 §3.1, ADR-0008).
@@ -391,6 +477,15 @@ object WireCodec {
         explicitNulls = true
     }
 
+    private val ROUTE_KEY_KEYS = setOf("trip_id", "trip_revision", "route_revision", "graph_version")
+    private val INTENT_CONTRACT_KEYS = setOf("schema_version", "intent_contract_id", "route_key", "profile")
+    private val INTENT_PROFILE_KEYS = setOf(
+        "right_turn_penalty_permille",
+        "narrow_road_penalty_permille",
+        "merge_penalty_permille",
+        "max_detour_ratio_permille",
+    )
+
     fun encodeRouteKey(key: RouteKey): JsonObject = buildJsonObject {
         put("trip_id", key.tripId)
         put("trip_revision", key.tripRevision)
@@ -404,6 +499,69 @@ object WireCodec {
         routeRevision = obj.requireString("route_revision"),
         graphVersion = obj.requireString("graph_version"),
     )
+
+    private fun decodeRouteKeyStrict(obj: JsonObject): RouteKey {
+        requireExactKeys(obj, ROUTE_KEY_KEYS, "RouteKey")
+        return RouteKey(
+            tripId = obj.requireStrictString("trip_id"),
+            tripRevision = obj.requireStrictString("trip_revision"),
+            routeRevision = obj.requireStrictString("route_revision"),
+            graphVersion = obj.requireStrictString("graph_version"),
+        )
+    }
+
+    fun encodeIntentProfile(profile: IntentProfile): JsonObject = buildJsonObject {
+        put("right_turn_penalty_permille", profile.rightTurnPenaltyPermille)
+        put("narrow_road_penalty_permille", profile.narrowRoadPenaltyPermille)
+        put("merge_penalty_permille", profile.mergePenaltyPermille)
+        if (profile.maxDetourRatioPermille != null) {
+            put("max_detour_ratio_permille", profile.maxDetourRatioPermille)
+        } else {
+            put("max_detour_ratio_permille", JsonNull)
+        }
+    }
+
+    fun decodeIntentProfile(obj: JsonObject): IntentProfile {
+        requireExactKeys(obj, INTENT_PROFILE_KEYS, "IntentProfile")
+        val maxDetourEl = obj["max_detour_ratio_permille"]
+            ?: throw IllegalArgumentException("Missing field 'max_detour_ratio_permille'")
+        val maxDetour = if (maxDetourEl is JsonNull) null else requireStrictIntValue(maxDetourEl, "max_detour_ratio_permille")
+        return IntentProfile(
+            rightTurnPenaltyPermille = obj.requireStrictInt("right_turn_penalty_permille"),
+            narrowRoadPenaltyPermille = obj.requireStrictInt("narrow_road_penalty_permille"),
+            mergePenaltyPermille = obj.requireStrictInt("merge_penalty_permille"),
+            maxDetourRatioPermille = maxDetour,
+        )
+    }
+
+    fun encodeIntentContract(contract: IntentContract): JsonObject = buildJsonObject {
+        put("schema_version", contract.schemaVersion)
+        put("intent_contract_id", contract.intentContractId)
+        put("route_key", encodeRouteKey(contract.routeKey))
+        put("profile", encodeIntentProfile(contract.profile))
+    }
+
+    fun decodeIntentContract(obj: JsonObject): IntentContract {
+        requireExactKeys(obj, INTENT_CONTRACT_KEYS, "IntentContract")
+        return IntentContract(
+            schemaVersion = obj.requireStrictInt("schema_version"),
+            intentContractId = obj.requireStrictString("intent_contract_id"),
+            routeKey = decodeRouteKeyStrict(obj.requireObject("route_key")),
+            profile = decodeIntentProfile(obj.requireObject("profile")),
+        )
+    }
+
+    fun encodeValidateOverrideRequest(request: ValidateOverrideRequest): ByteArray {
+        val obj = buildJsonObject {
+            put("code_line", request.codeLine)
+            put("contract", encodeIntentContract(request.contract))
+            put("utterance_id", request.utteranceId)
+            put("utterance_mono_ms", request.utteranceMonoMs)
+            put("ref_frame_seq", request.refFrameSeq)
+            if (request.pendingOfferId != null) put("pending_offer_id", request.pendingOfferId)
+        }
+        return obj.toString().toByteArray(Charsets.UTF_8)
+    }
 
     fun encodeFix(fix: Fix): JsonObject = buildJsonObject {
         put("at_mono_ms", fix.atMonoMs)
@@ -831,6 +989,37 @@ object WireCodec {
         reqId = obj["req_id"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull,
         detail = obj["detail"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull,
     )
+
+    private fun requireExactKeys(obj: JsonObject, expected: Set<String>, typeName: String) {
+        val unexpected = obj.keys - expected
+        if (unexpected.isNotEmpty()) {
+            throw IllegalArgumentException("$typeName has unknown field(s): $unexpected")
+        }
+        val missing = expected - obj.keys
+        if (missing.isNotEmpty()) {
+            throw IllegalArgumentException("$typeName missing required field(s): $missing")
+        }
+    }
+
+    private fun JsonObject.requireStrictString(key: String): String {
+        val prim = this[key]?.takeUnless { it is JsonNull }?.jsonPrimitive
+            ?: throw IllegalArgumentException("Missing string field '$key'")
+        require(prim.isString) { "Field '$key' must be a JSON string" }
+        return prim.content
+    }
+
+    private fun JsonObject.requireStrictInt(key: String): Int {
+        val el = this[key] ?: throw IllegalArgumentException("Missing integer field '$key'")
+        return requireStrictIntValue(el, key)
+    }
+
+    private fun requireStrictIntValue(el: JsonElement, key: String): Int {
+        if (el is JsonNull) throw IllegalArgumentException("Field '$key' must be an integer, got null")
+        val prim = el.jsonPrimitive
+        require(!prim.isString) { "Field '$key' must be a JSON integer, not string" }
+        return prim.content.toIntOrNull()
+            ?: throw IllegalArgumentException("Field '$key' must be an integer: ${prim.content}")
+    }
 
     private fun JsonObject.requireString(key: String): String =
         this[key]?.takeUnless { it is JsonNull }?.jsonPrimitive?.content

@@ -265,7 +265,7 @@ class NavigationSession(
         return result
     }
 
-    /** Calls `dc_validate_override` on the actor. */
+    /** Calls `dc_validate_override` on the actor with raw JSON bytes. */
     fun validateOverride(requestJson: ByteArray): Deferred<ByteArray> {
         val result = CompletableDeferred<ByteArray>()
         if (closedFlag.get()) {
@@ -275,6 +275,10 @@ class NavigationSession(
         controlChannel.trySend(ActorControl.ValidateOverrideCall(requestJson = requestJson, result = result))
         return result
     }
+
+    /** Calls `dc_validate_override` on the actor using a typed [ValidateOverrideRequest]. */
+    fun validateOverride(request: ValidateOverrideRequest): Deferred<ByteArray> =
+        validateOverride(WireCodec.encodeValidateOverrideRequest(request))
 
     /**
      * Requests clean actor shutdown and `dc_session_free`. Idempotent.

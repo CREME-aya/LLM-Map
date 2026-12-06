@@ -628,9 +628,15 @@ fn consent_and_undo_in_one_tick_leave_nothing_waiting() {
 // ---- CXL ---------------------------------------------------------------------------------
 
 fn cxl(s: &mut Session, at: u64) -> ValidateOverrideResult {
+    let route_key = s.route().expect("route loaded").route_key.clone();
     s.validate_override(ValidateOverrideRequest {
         code_line: "CXL".into(),
-        contract: json!({}),
+        contract: contracts::override_types::IntentContract {
+            schema_version: contracts::override_types::SchemaV1,
+            intent_contract_id: "ic-cxl".into(),
+            route_key,
+            profile: contracts::override_types::IntentProfile::default(),
+        },
         utterance_id: "u1".into(),
         utterance_mono_ms: at,
         ref_frame_seq: 0,

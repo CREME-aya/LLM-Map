@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "intent_contract_id": "ic-1",
+  "route_key": {
+    "trip_id": "t1",
+    "trip_revision": "1",
+    "route_revision": "1",
+    "graph_version": "g1"
+  },
+  "profile": {
+    "right_turn_penalty_permille": 1000,
+    "narrow_road_penalty_permille": 1000,
+    "merge_penalty_permille": 1000,
+    "max_detour_ratio_permille": null,
+    "extra": 1
+  }
+}

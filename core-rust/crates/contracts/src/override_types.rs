@@ -1,49 +1,91 @@
-//! dc_validate_override request/response and the expanded PersonalRoutingOverride.
-use crate::common::{MonoMs, RouteKey, U64Str};
-use serde::{Deserialize, Serialize};
+//! dc_validate_override request/response, IntentContract, and the expanded PersonalRoutingOverride.
+use crate::common::{non_empty_string, MonoMs, RouteKey, U64Str};
+use crate::rank::{
+    L2_PENALTY_PERMILLE_MAX, L2_PENALTY_PERMILLE_MIN, MAX_DETOUR_RATIO_PERMILLE_MAX,
+    MAX_DETOUR_RATIO_PERMILLE_MIN,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn l2_penalty_permille<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = u64::deserialize(d)?;
+    if !(L2_PENALTY_PERMILLE_MIN..=L2_PENALTY_PERMILLE_MAX).contains(&v) {
+        return Err(serde::de::Error::custom(format!(
+            "penalty_permille must be in {L2_PENALTY_PERMILLE_MIN}..={L2_PENALTY_PERMILLE_MAX}, got {v}"
+        )));
+    }
+    Ok(v)
+}
+
+fn required_opt_detour_ratio_permille<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u64>, D::Error> {
+    match Option::<u64>::deserialize(d)? {
+        None => Ok(None),
+        Some(v) if (MAX_DETOUR_RATIO_PERMILLE_MIN..=MAX_DETOUR_RATIO_PERMILLE_MAX).contains(&v) => {
+            Ok(Some(v))
+        }
+        Some(v) => Err(serde::de::Error::custom(format!(
+            "max_detour_ratio_permille must be in {MAX_DETOUR_RATIO_PERMILLE_MIN}..={MAX_DETOUR_RATIO_PERMILLE_MAX}, got {v}"
+        ))),
+    }
+}
 
 /// Request of dc_validate_override (docs v1.2 02 §2.1 / 03 §4.2:
 /// `{code_line, contract, utterance_id, utterance_mono_ms, ref_frame_seq, pending_offer_id?}`).
-/// `contract` (`IntentContract`) is kept as raw JSON at the wire boundary so `{}` remains
-/// accepted; `drive-core` reads the provisional typed fields of [`IntentContract`].
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValidateOverrideRequest {
     pub code_line: String,
-    pub contract: serde_json::Value,
+    pub contract: IntentContract,
     /// Required: same id as `asr_started` / `asr_result` (Gate 4 latency matching).
     pub utterance_id: String,
     pub utterance_mono_ms: MonoMs,
     /// `ManeuverHorizon.frame_seq` the refs were read from. JSON number, not U64Str
     /// (04 §2; team agreement 2026-11-24: frame_seq stays numeric).
     pub ref_frame_seq: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_offer_id: Option<String>,
 }
 
-/// Provisional typed view of `ValidateOverrideRequest.contract` (`IntentContract`, 03 §4.2).
-/// Every field is optional so `{}` works with defaults (`1000` per-mille L2 weights, current
-/// session route_key / L3 weights / detour). Unknown keys are ignored for forward
-/// compatibility while `IntentContract` has no formal JSON Schema yet.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct IntentContract {
-    pub intent_contract_id: Option<String>,
-    pub plan_request_id: Option<String>,
-    /// If present, must equal the session's current `route_key` (else `STALE_REVISION`).
-    pub route_key: Option<RouteKey>,
-    /// Optional L2 profile weights in per-mille (250..=4000, default 1000; 03 §5).
-    pub right_turn_penalty_permille: Option<u64>,
-    pub narrow_road_penalty_permille: Option<u64>,
-    pub merge_penalty_permille: Option<u64>,
-    /// Optional user detour cap ratio in per-mille (1000..=1350; 03 §5).
+/// L2 `profile_weights` snapshot passed inside [`IntentContract`] (03 §4.2 / §5).
+/// Ranges match `schema/intent-contract.schema.json` and 03 §5 DDL CHECK constraints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentProfile {
+    #[serde(deserialize_with = "l2_penalty_permille")]
+    pub right_turn_penalty_permille: u64,
+    #[serde(deserialize_with = "l2_penalty_permille")]
+    pub narrow_road_penalty_permille: u64,
+    #[serde(deserialize_with = "l2_penalty_permille")]
+    pub merge_penalty_permille: u64,
+    #[serde(deserialize_with = "required_opt_detour_ratio_permille")]
     pub max_detour_ratio_permille: Option<u64>,
-    /// Optional override of the session's current active L3 weights (for stateless / custom checks).
-    pub current_l3_weights: Option<Weights>,
-    /// Optional override of the session's current active detour setting.
-    pub current_detour: Option<Detour>,
-    /// Forbidden while driving (03 §4.2 `FORBIDDEN_WHILE_DRIVING`).
-    pub through_ref: Option<String>,
+}
+
+impl Default for IntentProfile {
+    fn default() -> Self {
+        Self {
+            right_turn_penalty_permille: 1_000,
+            narrow_road_penalty_permille: 1_000,
+            merge_penalty_permille: 1_000,
+            max_detour_ratio_permille: None,
+        }
+    }
+}
+
+/// Mirror of `schema/intent-contract.schema.json` (03 §4.2).
+///
+/// Kotlin passes only what Kotlin owns (SQLite L2 `profile` and observed `route_key`).
+/// Driving state, active L3 weights, and active detour are owned by the Rust session and
+/// forbidden on the wire. `through_ref` is excluded in Phase 1 (`deny_unknown_fields` → `E_SCHEMA`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentContract {
+    pub schema_version: SchemaV1,
+    #[serde(deserialize_with = "non_empty_string")]
+    pub intent_contract_id: String,
+    pub route_key: RouteKey,
+    pub profile: IntentProfile,
 }
 
 /// Rejection reasons (03 §4.2, 7 kinds). Fixed uppercase strings as written in the docs.

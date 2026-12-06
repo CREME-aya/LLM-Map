@@ -24,8 +24,11 @@ int main(void) {
     if (!s) { puts("FAIL session is NULL"); return 1; }
     fails += expect(dc_tick(s, in_str("{\"now_mono_ms\":10}")), "\"planner_cmds\":[]", "tick");
     fails += expect(dc_validate_override(s, in_str(
-        "{\"code_line\":\"YES\",\"contract\":{},\"utterance_id\":\"u1\",\"utterance_mono_ms\":1,\"ref_frame_seq\":1}")),
+        "{\"code_line\":\"YES\",\"contract\":{\"schema_version\":1,\"intent_contract_id\":\"ic-1\",\"route_key\":{\"trip_id\":\"t1\",\"trip_revision\":\"1\",\"route_revision\":\"1\",\"graph_version\":\"g1\"},\"profile\":{\"right_turn_penalty_permille\":1000,\"narrow_road_penalty_permille\":1000,\"merge_penalty_permille\":1000,\"max_detour_ratio_permille\":null}},\"utterance_id\":\"u1\",\"utterance_mono_ms\":1,\"ref_frame_seq\":1}")),
         "NO_PENDING_TARGET", "validate_override");
+    fails += expect(dc_validate_override(s, in_str(
+        "{\"code_line\":\"OVR rc=H\",\"contract\":{\"schema_version\":1,\"intent_contract_id\":\"ic-1\",\"route_key\":{\"trip_id\":\"t1\",\"trip_revision\":\"1\",\"route_revision\":\"1\",\"graph_version\":\"g1\"},\"profile\":{\"right_turn_penalty_permille\":1000,\"narrow_road_penalty_permille\":1000,\"merge_penalty_permille\":1000,\"max_detour_ratio_permille\":null},\"through_ref\":\"a1\"},\"utterance_id\":\"u1\",\"utterance_mono_ms\":1,\"ref_frame_seq\":1}")),
+        "E_SCHEMA", "validate_override(through_ref)");
     /* no current route: the commit's route_key is stale */
     fails += expect(dc_route_commit(s, in_str("{\"req_id\":\"r1\",\"expected_route_key\":{\"trip_id\":\"t\",\"trip_revision\":\"1\",\"route_revision\":\"1\",\"graph_version\":\"g\"}}")), "E_STALE", "route_commit");
     /* req_id is required (omitted or null -> E_SCHEMA) */
