@@ -11,7 +11,8 @@ use contracts::facts::{
 };
 use contracts::horizon::{Arrow, Evidence, HorizonStatus};
 use contracts::override_types::{
-    Detour, Level, RejectCode, ValidateOverrideRequest, ValidateOverrideResult, Weights,
+    Detour, IntentContract, IntentProfile, Level, RejectCode, SchemaV1, ValidateOverrideRequest,
+    ValidateOverrideResult, Weights,
 };
 use contracts::route::{RouteBundle, RouteCommitRequest};
 use contracts::tick::{
@@ -136,11 +137,24 @@ fn tick(s: &mut Session, now: u64, fix: Option<Fix>, events: Vec<Value>) -> Tick
     s.tick(input)
 }
 
+fn contract_for(route_key: &RouteKey) -> IntentContract {
+    contract_with_profile(route_key, IntentProfile::default())
+}
+
+fn contract_with_profile(route_key: &RouteKey, profile: IntentProfile) -> IntentContract {
+    IntentContract {
+        schema_version: SchemaV1,
+        intent_contract_id: "ic-test-1".to_owned(),
+        route_key: route_key.clone(),
+        profile,
+    }
+}
+
 fn ovr_req(
     code_line: &str,
     utterance_mono_ms: u64,
     ref_frame_seq: u64,
-    contract: Value,
+    contract: IntentContract,
 ) -> ValidateOverrideRequest {
     ValidateOverrideRequest {
         code_line: code_line.to_owned(),
@@ -215,12 +229,7 @@ fn ready_override(code_line: &str) -> (Session, RouteBundle, RouteKey, String, S
     let o1 = tick(&mut s, 10_000, Some(fix_x(&orig, 10_000, START_X)), vec![]);
     let frame_seq = o1.horizon.unwrap().frame_seq;
     let res = s
-        .validate_override(ovr_req(
-            code_line,
-            10_000,
-            frame_seq,
-            json!({"route_key": rk}),
-        ))
+        .validate_override(ovr_req(code_line, 10_000, frame_seq, contract_for(&rk)))
         .unwrap();
     let ValidateOverrideResult::Applied {
         override_id,
@@ -279,12 +288,7 @@ fn stale_revision_route_key_and_jp_refs_vs_weights_only() {
     let mut wrong_rk = rk.clone();
     wrong_rk.route_revision = U64Str(99);
     let r = s
-        .validate_override(ovr_req(
-            "OVR rc=H",
-            10_000,
-            seq1,
-            json!({"route_key": wrong_rk}),
-        ))
+        .validate_override(ovr_req("OVR rc=H", 10_000, seq1, contract_for(&wrong_rk)))
         .unwrap();
     assert_eq!(
         r,
@@ -305,18 +309,13 @@ fn stale_revision_route_key_and_jp_refs_vs_weights_only() {
 
     // Weight-only OVR with stale frame_seq (even 0!) and matching route_key -> Applied!
     let r = s
-        .validate_override(ovr_req("OVR rc=H", 11_000, 0, json!({"route_key": rk})))
+        .validate_override(ovr_req("OVR rc=H", 11_000, 0, contract_for(&rk)))
         .unwrap();
     assert!(matches!(r, ValidateOverrideResult::Applied { .. }), "{r:?}");
 
     // jp=next with old seq1 where refs.next STILL points to the SAME junction -> Applied!
     let r = s
-        .validate_override(ovr_req(
-            "OVR jp=next",
-            11_000,
-            seq1,
-            json!({"route_key": rk}),
-        ))
+        .validate_override(ovr_req("OVR jp=next", 11_000, seq1, contract_for(&rk)))
         .unwrap();
     assert!(matches!(r, ValidateOverrideResult::Applied { .. }), "{r:?}");
 
@@ -329,12 +328,7 @@ fn stale_revision_route_key_and_jp_refs_vs_weights_only() {
 
     // jp=next referencing seq1 (when j0-1 was next, now None) -> STALE_REVISION!
     let r = s
-        .validate_override(ovr_req(
-            "OVR jp=next",
-            13_000,
-            seq1,
-            json!({"route_key": rk}),
-        ))
+        .validate_override(ovr_req("OVR jp=next", 13_000, seq1, contract_for(&rk)))
         .unwrap();
     assert_eq!(
         r,
@@ -345,12 +339,7 @@ fn stale_revision_route_key_and_jp_refs_vs_weights_only() {
 
     // jp=next referencing current seq3 (no upcoming difficult junction) -> UNKNOWN_REF!
     let r = s
-        .validate_override(ovr_req(
-            "OVR jp=next",
-            13_000,
-            seq3,
-            json!({"route_key": rk}),
-        ))
+        .validate_override(ovr_req("OVR jp=next", 13_000, seq3, contract_for(&rk)))
         .unwrap();
     assert_eq!(
         r,
@@ -378,13 +367,13 @@ fn expired_30s_and_jp_next_deadline_boundaries() {
 
     // Exact 30 s boundary: now (40_000) == utterance (10_000) + 30_000 -> NOT expired
     let r = s
-        .validate_override(ovr_req("OVR rc=H", 10_000, seq, json!({"route_key": rk})))
+        .validate_override(ovr_req("OVR rc=H", 10_000, seq, contract_for(&rk)))
         .unwrap();
     assert!(matches!(r, ValidateOverrideResult::Applied { .. }), "{r:?}");
 
     // 1 ms past 30 s: now (40_000) > utterance (9_999) + 30_000 -> EXPIRED
     let r = s
-        .validate_override(ovr_req("OVR rc=H", 9_999, seq, json!({"route_key": rk})))
+        .validate_override(ovr_req("OVR rc=H", 9_999, seq, contract_for(&rk)))
         .unwrap();
     assert_eq!(
         r,
@@ -400,7 +389,7 @@ fn expired_30s_and_jp_next_deadline_boundaries() {
             "OVR jp=next",
             next_deadline,
             seq,
-            json!({"route_key": rk}),
+            contract_for(&rk),
         ))
         .unwrap();
     assert_eq!(
@@ -421,7 +410,7 @@ fn no_effect_and_jp_last_without_route_change() {
     // Expanded weights equal current (L2=1000, L3=None/Normal) and detour unchanged -> NO_EFFECT
     for line in ["OVR rc=N", "OVR nr=N mg=N", "OVR dt=S", "OVR rc=N dt=S"] {
         let r = s
-            .validate_override(ovr_req(line, 10_000, seq, json!({"route_key": rk})))
+            .validate_override(ovr_req(line, 10_000, seq, contract_for(&rk)))
             .unwrap();
         assert_eq!(
             r,
@@ -434,12 +423,7 @@ fn no_effect_and_jp_last_without_route_change() {
 
     // jp=last alone with no passed junction: Applied with review_proposal=None, NO route search
     let r = s
-        .validate_override(ovr_req(
-            "OVR jp=last",
-            10_000,
-            seq,
-            json!({"route_key": rk}),
-        ))
+        .validate_override(ovr_req("OVR jp=last", 10_000, seq, contract_for(&rk)))
         .unwrap();
     match r {
         ValidateOverrideResult::Applied {
@@ -462,7 +446,7 @@ fn no_effect_and_jp_last_without_route_change() {
             "OVR jp=last",
             13_000,
             seq_passed,
-            json!({"route_key": rk}),
+            contract_for(&rk),
         ))
         .unwrap();
     match r {
@@ -809,7 +793,7 @@ fn override_priority_order_and_supersede_and_cancel_commit() {
     tick(&mut s, 10_700, None, vec![]);
 
     let res2 = s
-        .validate_override(ovr_req("OVR nr=H", 11_000, 0, json!({"route_key": rk})))
+        .validate_override(ovr_req("OVR nr=H", 11_000, 0, contract_for(&rk)))
         .unwrap();
     assert!(matches!(res2, ValidateOverrideResult::Applied { .. }));
     let o_sup = tick(&mut s, 11_100, None, vec![]);
@@ -841,7 +825,7 @@ fn override_priority_order_and_supersede_and_cancel_commit() {
         })],
     );
     let cxl_res = s2
-        .validate_override(ovr_req("CXL", 12_000, 0, json!({})))
+        .validate_override(ovr_req("CXL", 12_000, 0, contract_for(&rk2)))
         .unwrap();
     assert_eq!(
         cxl_res,
@@ -915,7 +899,7 @@ fn dict_yes_does_not_transfer_when_confirm_replaced_during_asr() {
 
     // Before ASR finishes, ovr-1 is superseded by ovr-2
     assert!(matches!(
-        s.validate_override(ovr_req("OVR nr=H", 11_100, 0, json!({"route_key": rk}))),
+        s.validate_override(ovr_req("OVR nr=H", 11_100, 0, contract_for(&rk))),
         Ok(ValidateOverrideResult::Applied { .. })
     ));
     let o_start2 = tick(&mut s, 11_200, None, vec![]);
@@ -1013,7 +997,7 @@ fn jp_next_junction_deadline_expires_confirm_before_30s() {
             "OVR jp=next",
             10_000,
             h1.frame_seq,
-            json!({"route_key": rk}),
+            contract_for(&rk),
         ))
         .unwrap()
     else {
@@ -1189,7 +1173,7 @@ fn override_commit_retains_divergence_and_weights_after_expired_undo() {
     );
     // > 5 s later: undo attempt expires and clears self.undo, leaving commit unsettled
     let expired_undo = s
-        .validate_override(ovr_req("CXL", 18_000, 0, json!({})))
+        .validate_override(ovr_req("CXL", 18_000, 0, contract_for(&rk)))
         .unwrap();
     assert_eq!(
         expired_undo,
@@ -1234,7 +1218,7 @@ fn override_commit_retains_divergence_and_weights_after_expired_undo() {
         })],
     );
     let expired_undo2 = s2
-        .validate_override(ovr_req("CXL", 18_000, 0, json!({})))
+        .validate_override(ovr_req("CXL", 18_000, 0, contract_for(&rk2)))
         .unwrap();
     assert_eq!(
         expired_undo2,
@@ -1350,7 +1334,7 @@ fn outstanding_override_commit_cancelled_on_off_route_and_refused_when_not_track
     let ValidateOverrideResult::Applied {
         override_id: oid2, ..
     } = s2
-        .validate_override(ovr_req("OVR rc=H", 10_000, seq2, json!({"route_key": rk2})))
+        .validate_override(ovr_req("OVR rc=H", 10_000, seq2, contract_for(&rk2)))
         .unwrap()
     else {
         panic!("expected Applied");
@@ -1472,12 +1456,7 @@ fn commit_tight_override_session(
         expires_at_mono_ms,
         ..
     } = s
-        .validate_override(ovr_req(
-            "OVR rc=H dt=T",
-            10_000,
-            0,
-            json!({"route_key": rk}),
-        ))
+        .validate_override(ovr_req("OVR rc=H dt=T", 10_000, 0, contract_for(&rk)))
         .unwrap()
     else {
         panic!("expected Applied");
@@ -1851,4 +1830,160 @@ fn tight_detour_expires_before_at_after_deadline_and_resets_on_trip_finish() {
                 && l.detail.as_deref() == Some("route_finished")));
         assert_ne!(o_fin.next_wake_mono_ms, Some(40_001));
     }
+}
+
+// ---- 8. IntentContract (03 §4.2): test-only hooks, profile bounds, and CXL staleness ---
+
+#[test]
+fn test_only_hooks_replace_wire_current_l3_weights_and_detour() {
+    let orig = main_line();
+    let (mut s, rk) = session_on(&orig);
+    tick(&mut s, 10_000, Some(fix_x(&orig, 10_000, START_X)), vec![]);
+
+    // Inject active L3 weights via #[doc(hidden)] test hook: matching OVR -> NO_EFFECT,
+    // differing OVR -> Applied.
+    s.set_active_l3_weights_for_test(Weights {
+        crossing_right: Some(Level::High),
+        narrow_road: None,
+        merge: None,
+    });
+    assert_eq!(
+        s.validate_override(ovr_req("OVR rc=H", 10_000, 0, contract_for(&rk)))
+            .unwrap(),
+        ValidateOverrideResult::Rejected {
+            code: RejectCode::NoEffect
+        }
+    );
+    assert!(matches!(
+        s.validate_override(ovr_req("OVR rc=N", 10_000, 0, contract_for(&rk)))
+            .unwrap(),
+        ValidateOverrideResult::Applied { .. }
+    ));
+
+    // Inject active Detour::Tight via #[doc(hidden)] test hook with expiry 40_000:
+    // before/at expiry, OVR dt=T is NO_EFFECT and OVR dt=S is Applied.
+    s.set_active_detour_for_test(Detour::Tight, Some(40_000));
+    assert_eq!(
+        s.validate_override(ovr_req("OVR dt=T", 20_000, 0, contract_for(&rk)))
+            .unwrap(),
+        ValidateOverrideResult::Rejected {
+            code: RejectCode::NoEffect
+        }
+    );
+    assert!(matches!(
+        s.validate_override(ovr_req("OVR dt=S", 20_000, 0, contract_for(&rk)))
+            .unwrap(),
+        ValidateOverrideResult::Applied { .. }
+    ));
+
+    // After expiry (40_001), active_detour reverts to Standard so OVR dt=T is Applied again.
+    tick(&mut s, 40_001, None, vec![]);
+    assert!(matches!(
+        s.validate_override(ovr_req("OVR dt=T", 40_001, 0, contract_for(&rk)))
+            .unwrap(),
+        ValidateOverrideResult::Applied { .. }
+    ));
+}
+
+#[test]
+fn intent_contract_profile_applies_l2_weights_max_detour_and_rejects_stale_or_invalid() {
+    let orig = main_line();
+    let (mut s, rk) = session_on(&orig);
+    let o1 = tick(&mut s, 10_000, Some(fix_x(&orig, 10_000, START_X)), vec![]);
+    let seq = o1.horizon.unwrap().frame_seq;
+
+    // Direct Rust construction with out-of-range L2 weight or empty id returns E_SCHEMA.
+    let bad_weight = contract_with_profile(
+        &rk,
+        IntentProfile {
+            right_turn_penalty_permille: 249,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        s.validate_override(ovr_req("OVR rc=H", 10_000, seq, bad_weight))
+            .unwrap_err()
+            .code,
+        ErrorCode::Schema
+    );
+    let bad_detour = contract_with_profile(
+        &rk,
+        IntentProfile {
+            max_detour_ratio_permille: Some(1_351),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        s.validate_override(ovr_req("OVR rc=H", 10_000, seq, bad_detour))
+            .unwrap_err()
+            .code,
+        ErrorCode::Schema
+    );
+    let mut bad_id = contract_for(&rk);
+    bad_id.intent_contract_id.clear();
+    assert_eq!(
+        s.validate_override(ovr_req("OVR rc=H", 10_000, seq, bad_id))
+            .unwrap_err()
+            .code,
+        ErrorCode::Schema
+    );
+
+    // Stale route_key is rejected with STALE_REVISION even on CXL.
+    let mut wrong_rk = rk.clone();
+    wrong_rk.route_revision = U64Str(99);
+    assert_eq!(
+        s.validate_override(ovr_req("CXL", 10_000, seq, contract_for(&wrong_rk)))
+            .unwrap(),
+        ValidateOverrideResult::Rejected {
+            code: RejectCode::StaleRevision
+        }
+    );
+
+    // Valid custom L2 profile: right_turn_penalty_permille = 2000, max_detour_ratio_permille = 1050.
+    // OVR rc=H -> combined right_turn weight = 2000 * 2000 / 1000 = 4000 permille.
+    // base_eta = 600_000 -> user max_detour_ratio 1050 caps delta at 600_000 * 50 / 1000 = 30_000 ms.
+    let mut custom_contract = contract_with_profile(
+        &rk,
+        IntentProfile {
+            right_turn_penalty_permille: 2_000,
+            narrow_road_penalty_permille: 1_000,
+            merge_penalty_permille: 1_000,
+            max_detour_ratio_permille: Some(1_050),
+        },
+    );
+    custom_contract.intent_contract_id = "ic-custom-l2".to_owned();
+    let applied = s
+        .validate_override(ovr_req("OVR rc=H", 10_000, seq, custom_contract))
+        .unwrap();
+    match applied {
+        ValidateOverrideResult::Applied { override_, .. } => {
+            assert_eq!(override_.intent_contract_id, "ic-custom-l2");
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    }
+    let o_start = tick(&mut s, 10_100, None, vec![]);
+    let req_id = match &o_start.planner_cmds[..] {
+        [PlannerCmd::Start { req_id, .. }] => req_id.clone(),
+        other => panic!("expected override start, got {other:?}"),
+    };
+    tick(
+        &mut s,
+        10_500,
+        None,
+        vec![search_finished_ev(10_500, &req_id, &rk)],
+    );
+    // +35_000 ms delta is well within default DetourPolicy (180 s) but exceeds user cap 1050 (30 s)!
+    let base = make_facts(&rk.graph_version, 600_000, 1);
+    let alt_over_user_cap = make_facts(&rk.graph_version, 635_000, 0);
+    assert_eq!(
+        s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id,
+            now_mono_ms: 10_600,
+            alt_facts: alt_over_user_cap,
+            base_facts: base,
+        }),
+        AvoidOfferEvalResult::Declined {
+            reason: AvoidDeclineReason::OverDetourCap,
+        }
+    );
 }

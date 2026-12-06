@@ -1008,11 +1008,12 @@ fn route_changed_all_four_reasons_signed_delta_and_zero_old_revision_speech() {
     let val = so
         .validate_override(ValidateOverrideRequest {
             code_line: "OVR rc=H".into(),
-            contract: json!({
-                "route_key": rk_o1,
-                "intent_contract_id": "ic-1",
-                "plan_request_id": "pl-1"
-            }),
+            contract: contracts::override_types::IntentContract {
+                schema_version: contracts::override_types::SchemaV1,
+                intent_contract_id: "ic-1".into(),
+                route_key: rk_o1.clone(),
+                profile: contracts::override_types::IntentProfile::default(),
+            },
             utterance_id: "u1".into(),
             utterance_mono_ms: 10_100,
             ref_frame_seq: so.frame_seq(),

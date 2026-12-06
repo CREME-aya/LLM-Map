@@ -196,9 +196,15 @@ fn consent_ev(at: u64, on: bool) -> Event {
 }
 
 fn bmk(s: &mut Session, utterance_mono_ms: u64) -> ValidateOverrideResult {
+    let route_key = s.route().expect("route loaded").route_key.clone();
     s.validate_override(ValidateOverrideRequest {
         code_line: "BMK\n".into(),
-        contract: json!({}),
+        contract: contracts::override_types::IntentContract {
+            schema_version: contracts::override_types::SchemaV1,
+            intent_contract_id: "ic-bmk".into(),
+            route_key,
+            profile: contracts::override_types::IntentProfile::default(),
+        },
         utterance_id: format!("u-{utterance_mono_ms}"),
         utterance_mono_ms,
         ref_frame_seq: s.frame_seq(),

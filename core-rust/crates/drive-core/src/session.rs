@@ -691,6 +691,24 @@ impl Session {
         self.planner.record_plan_ok_for_test(req_id, route_key);
     }
 
+    /// Test hook: sets the session's active L3 override weights (replaces the removed
+    /// provisional `IntentContract.current_l3_weights` wire field, 03 §4.2).
+    #[doc(hidden)]
+    pub fn set_active_l3_weights_for_test(&mut self, weights: Weights) {
+        self.active_l3_weights = weights;
+    }
+
+    /// Test hook: sets the session's active L3 detour setting and optional expiry
+    /// (replaces the removed provisional `IntentContract.current_detour` wire field, 03 §4.2).
+    #[doc(hidden)]
+    pub fn set_active_detour_for_test(&mut self, detour: Detour, expires_at_mono_ms: Option<u64>) {
+        self.active_detour = detour;
+        self.active_detour_expires_at_mono_ms = match detour {
+            Detour::Tight => expires_at_mono_ms,
+            Detour::Standard => None,
+        };
+    }
+
     /// `commit` req_ids Rust emitted that no `dc_route_commit` has settled yet.
     pub fn issued_commits(&self) -> impl Iterator<Item = &str> {
         self.issued_commits.iter().map(|(r, _, _)| r.as_str())
@@ -2709,6 +2727,7 @@ impl Session {
         &mut self,
         req: ValidateOverrideRequest,
     ) -> Result<ValidateOverrideResult, CoreError> {
+        validate_intent_contract(&req.contract)?;
         let rejected = |code| Ok(ValidateOverrideResult::Rejected { code });
         let cmd = match command_line::parse(&req.code_line) {
             Ok(c) => c,
@@ -2719,6 +2738,11 @@ impl Session {
         let mut detour_log = Vec::new();
         self.expire_active_detour(now, &mut detour_log);
         self.pending_log.extend(detour_log);
+        if let Some(ref current_rk) = self.current_route_key {
+            if req.contract.route_key != *current_rk {
+                return rejected(RejectCode::StaleRevision);
+            }
+        }
         match cmd {
             Command::Cxl => self.handle_cxl_override(now, at, req.pending_offer_id.as_deref()),
             // L3 BMK ("あとで詳しく", 03 §4.1, 05 §6.2): target is the currently Speaking POI,
@@ -2872,49 +2896,17 @@ impl Session {
         args: OvrArgs,
     ) -> Result<ValidateOverrideResult, CoreError> {
         let rejected = |code| Ok(ValidateOverrideResult::Rejected { code });
-        if !req.contract.is_object() {
-            return Err(CoreError::new(
-                ErrorCode::Schema,
-                "validate_override: contract must be a JSON object",
-            ));
-        }
-        let contract: IntentContract = serde_json::from_value(req.contract).map_err(|e| {
-            CoreError::new(
-                ErrorCode::Schema,
-                format!("validate_override contract: {e}"),
-            )
-        })?;
-        // Validate optional numeric ranges in contract (same rules as dc_rank / 03 §5).
-        let l2_range = L2_PENALTY_PERMILLE_MIN..=L2_PENALTY_PERMILLE_MAX;
-        let l2_rc = contract.right_turn_penalty_permille.unwrap_or(1_000);
-        let l2_nr = contract.narrow_road_penalty_permille.unwrap_or(1_000);
-        let l2_mg = contract.merge_penalty_permille.unwrap_or(1_000);
-        if !l2_range.contains(&l2_rc) || !l2_range.contains(&l2_nr) || !l2_range.contains(&l2_mg) {
-            return Err(CoreError::new(
-                ErrorCode::Schema,
-                "validate_override: L2 *_penalty_permille must be in 250..=4000",
-            ));
-        }
-        if let Some(r) = contract.max_detour_ratio_permille {
-            if !(MAX_DETOUR_RATIO_PERMILLE_MIN..=MAX_DETOUR_RATIO_PERMILLE_MAX).contains(&r) {
-                return Err(CoreError::new(
-                    ErrorCode::Schema,
-                    "validate_override: max_detour_ratio_permille must be in 1000..=1350",
-                ));
-            }
-        }
-        if contract.through_ref.is_some() && self.is_driving {
-            return rejected(RejectCode::ForbiddenWhileDriving);
-        }
+        let contract = req.contract;
+        let l2_rc = contract.profile.right_turn_penalty_permille;
+        let l2_nr = contract.profile.narrow_road_penalty_permille;
+        let l2_mg = contract.profile.merge_penalty_permille;
 
         // 1. STALE_REVISION on route_key (always checked, 03 §4.2).
         let Some(current_rk) = self.current_route_key.clone() else {
             return rejected(RejectCode::StaleRevision);
         };
-        if let Some(ref c_rk) = contract.route_key {
-            if *c_rk != current_rk {
-                return rejected(RejectCode::StaleRevision);
-            }
+        if contract.route_key != current_rk {
+            return rejected(RejectCode::StaleRevision);
         }
 
         // 2. EXPIRED: now_mono_ms > utterance_mono_ms + 30 s (03 §4.2).
@@ -2994,10 +2986,8 @@ impl Session {
         // 4. NO_EFFECT: expanded 3-axis weights equal current (L2 × active L3), detour
         // unchanged, and no `jp` specified (03 §4.2).
         let scale = L3LevelScale::default();
-        let cur_l3 = contract
-            .current_l3_weights
-            .unwrap_or_else(|| self.active_l3_weights.clone());
-        let cur_detour = contract.current_detour.unwrap_or(self.active_detour);
+        let cur_l3 = self.active_l3_weights.clone();
+        let cur_detour = self.active_detour;
         let prev_detour_expires_at_mono_ms = if cur_detour == Detour::Tight {
             self.active_detour_expires_at_mono_ms
         } else {
@@ -3033,18 +3023,14 @@ impl Session {
 
         let override_id = format!("ovr-{}", self.next_override_seq);
         self.next_override_seq += 1;
-        let intent_contract_id = contract
-            .intent_contract_id
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "default".to_owned());
-        let plan_request_id = contract
-            .plan_request_id
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.planner.plan().map(|p| p.plan_request_id.clone()))
+        let plan_request_id = self
+            .planner
+            .plan()
+            .map(|p| p.plan_request_id.clone())
             .unwrap_or_else(|| "drive".to_owned());
         let override_ = PersonalRoutingOverride {
             schema_version: SchemaV1,
-            intent_contract_id,
+            intent_contract_id: contract.intent_contract_id,
             plan_request_id,
             trip_revision: current_rk.trip_revision,
             action: OverrideAction::SuggestRoutePreference,
@@ -3093,7 +3079,7 @@ impl Session {
                     new_detour,
                     prev_detour_expires_at_mono_ms,
                     new_detour_expires_at_mono_ms,
-                    max_detour_ratio_permille: contract.max_detour_ratio_permille,
+                    max_detour_ratio_permille: contract.profile.max_detour_ratio_permille,
                     has_jp_next,
                     jp_edge_pair,
                     jp_deadline_mono_ms,
@@ -3118,6 +3104,40 @@ impl Session {
             expires_at_mono_ms,
         })
     }
+}
+
+fn validate_intent_contract(contract: &IntentContract) -> Result<(), CoreError> {
+    if contract.intent_contract_id.is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::Schema,
+            "validate_override: intent_contract_id must not be empty",
+        ));
+    }
+    if contract.route_key.trip_id.is_empty() || contract.route_key.graph_version.is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::Schema,
+            "validate_override: route_key.trip_id and graph_version must not be empty",
+        ));
+    }
+    let l2_range = L2_PENALTY_PERMILLE_MIN..=L2_PENALTY_PERMILLE_MAX;
+    if !l2_range.contains(&contract.profile.right_turn_penalty_permille)
+        || !l2_range.contains(&contract.profile.narrow_road_penalty_permille)
+        || !l2_range.contains(&contract.profile.merge_penalty_permille)
+    {
+        return Err(CoreError::new(
+            ErrorCode::Schema,
+            "validate_override: L2 *_penalty_permille must be in 250..=4000",
+        ));
+    }
+    if let Some(r) = contract.profile.max_detour_ratio_permille {
+        if !(MAX_DETOUR_RATIO_PERMILLE_MIN..=MAX_DETOUR_RATIO_PERMILLE_MAX).contains(&r) {
+            return Err(CoreError::new(
+                ErrorCode::Schema,
+                "validate_override: max_detour_ratio_permille must be in 1000..=1350",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn log_req(at: u64, what: &str, req_id: &str, detail: &str) -> LogEvent {

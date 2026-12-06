@@ -36,10 +36,21 @@ pub type MonoMs = u64;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteKey {
+    #[serde(deserialize_with = "non_empty_string")]
     pub trip_id: String,
     pub trip_revision: U64Str,
     pub route_revision: U64Str,
+    #[serde(deserialize_with = "non_empty_string")]
     pub graph_version: String,
+}
+
+/// Non-empty string matching JSON Schema `"minLength": 1`.
+pub(crate) fn non_empty_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.is_empty() {
+        return Err(serde::de::Error::custom("must not be empty"));
+    }
+    Ok(s)
 }
 
 /// `Option<T>` that must be present (may be `null`). Without `deserialize_with`, serde would

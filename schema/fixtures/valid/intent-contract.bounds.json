@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "intent_contract_id": "ic-bounds",
+  "route_key": {
+    "trip_id": "t-bounds",
+    "trip_revision": "3",
+    "route_revision": "7",
+    "graph_version": "jp-2026-11"
+  },
+  "profile": {
+    "right_turn_penalty_permille": 250,
+    "narrow_road_penalty_permille": 4000,
+    "merge_penalty_permille": 1000,
+    "max_detour_ratio_permille": 1350
+  }
+}

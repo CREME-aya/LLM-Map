@@ -1079,12 +1079,28 @@ class NavigationSessionTest {
         assertFalse(session.hasHeldBundle("req-late"))
         assertFalse(session.hasHeldFacts("facts-late"))
 
-        // validateOverride runs on actor and returns raw envelope.
-        val ovBytes = session.validateOverride("""{"code_line":"CXL"}""".toByteArray())
+        // validateOverride runs on actor and returns raw envelope (using typed IntentContract).
+        val ovBytes = session.validateOverride(
+            ValidateOverrideRequest(
+                codeLine = "CXL",
+                contract = IntentContract(
+                    intentContractId = "ic-nav-1",
+                    routeKey = rkChosen,
+                    profile = IntentProfile(),
+                ),
+                utteranceId = "u-cxl",
+                utteranceMonoMs = 510L,
+                refFrameSeq = 0L,
+            ),
+        )
         runCurrent()
         val ovJson = Json.parseToJsonElement(String(ovBytes.await(), Charsets.UTF_8)).jsonObject
         assertEquals("rejected", ovJson["data"]!!.jsonObject["result"]!!.jsonPrimitive.content)
         assertEquals(1, fake.validateOverrideCalls.size)
+        val sentContract = fake.validateOverrideCalls[0].input["contract"]!!.jsonObject
+        assertEquals(1, sentContract["schema_version"]!!.jsonPrimitive.content.toInt())
+        assertEquals("ic-nav-1", sentContract["intent_contract_id"]!!.jsonPrimitive.content)
+        assertEquals(rkChosen, WireCodec.decodeRouteKey(sentContract["route_key"]!!.jsonObject))
 
         session.closeAndJoin()
     }

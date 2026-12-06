@@ -9,11 +9,12 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const BASE: &str = "https://slm-map.invalid/schema/";
-const SCHEMAS: [&str; 10] = [
+const SCHEMAS: [&str; 11] = [
     "common",
     "trip-plan-snapshot",
     "candidate-facts",
     "maneuver-horizon",
+    "intent-contract",
     "personal-routing-override",
     "tick",
     "route-bundle",
@@ -336,6 +337,47 @@ fn rust_mirror_agrees_on_exchange() {
         }
     }
     assert!(seen >= 10, "exchange fixtures found: {seen}");
+}
+
+/// contracts::override_types::IntentContract agrees with intent-contract.schema.json on every
+/// valid and invalid fixture, including unknown fields (`through_ref`, `current_l3_weights`,
+/// `current_detour`, `is_driving`) and 03 §5 numeric bounds.
+#[test]
+fn rust_mirror_agrees_on_intent_contract() {
+    use contracts::override_types::IntentContract;
+    let c = compile("intent-contract");
+    let mut seen_valid = 0;
+    let mut seen_invalid = 0;
+    for kind in ["valid", "invalid"] {
+        for (schema, path) in fixtures(kind) {
+            if schema != "intent-contract" {
+                continue;
+            }
+            let f = path.file_name().unwrap().to_string_lossy().to_string();
+            let v = load(&path);
+            let parsed = serde_json::from_value::<IntentContract>(v.clone());
+            if kind == "valid" {
+                seen_valid += 1;
+                assert_eq!(errors(&c, &v), Vec::<String>::new(), "{f}");
+                let typed = parsed.unwrap_or_else(|e| panic!("serde {f}: {e}"));
+                let back = serde_json::to_value(&typed).unwrap();
+                assert_eq!(errors(&c, &back), Vec::<String>::new(), "round trip {f}");
+                assert_eq!(back, v, "exact round trip {f}");
+            } else {
+                seen_invalid += 1;
+                assert!(!c.is_valid(&v), "schema should reject {f}");
+                assert!(parsed.is_err(), "serde should reject {f}");
+            }
+        }
+    }
+    assert!(
+        seen_valid >= 3,
+        "valid intent-contract fixtures: {seen_valid}"
+    );
+    assert!(
+        seen_invalid >= 15,
+        "invalid intent-contract fixtures: {seen_invalid}"
+    );
 }
 
 #[test]

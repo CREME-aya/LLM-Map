@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "intent_contract_id": "ic-detour-min",
+  "route_key": {
+    "trip_id": "t1",
+    "trip_revision": "1",
+    "route_revision": "2",
+    "graph_version": "g1"
+  },
+  "profile": {
+    "right_turn_penalty_permille": 1500,
+    "narrow_road_penalty_permille": 1200,
+    "merge_penalty_permille": 800,
+    "max_detour_ratio_permille": 1000
+  }
+}

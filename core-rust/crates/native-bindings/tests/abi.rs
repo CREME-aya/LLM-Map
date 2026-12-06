@@ -23,6 +23,25 @@ fn abi_version_word() {
     assert_eq!(dc_abi_version(), 0x0001_0001);
 }
 
+fn sample_intent_contract() -> Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "intent_contract_id": "ic-1",
+        "route_key": {
+            "trip_id": "t1",
+            "trip_revision": "1",
+            "route_revision": "1",
+            "graph_version": "g1"
+        },
+        "profile": {
+            "right_turn_penalty_permille": 1000,
+            "narrow_road_penalty_permille": 1000,
+            "merge_penalty_permille": 1000,
+            "max_detour_ratio_permille": null
+        }
+    })
+}
+
 #[test]
 fn session_lifecycle_and_tick() {
     unsafe {
@@ -42,15 +61,31 @@ fn session_lifecycle_and_tick() {
         assert_eq!(v["ok"], true, "{v}");
         assert_eq!(v["data"]["planner_cmds"], serde_json::json!([]));
         assert_eq!(v["data"]["next_wake_mono_ms"], Value::Null);
-        let v = take(dc_validate_override(s, din(br#"{"code_line":"OVR rc=H rc=L","contract":{},"utterance_id":"u1","utterance_mono_ms":1,"ref_frame_seq":1}"#)));
+        let syntax_req = serde_json::json!({
+            "code_line": "OVR rc=H rc=L",
+            "contract": sample_intent_contract(),
+            "utterance_id": "u1",
+            "utterance_mono_ms": 1,
+            "ref_frame_seq": 1
+        });
+        let v = take(dc_validate_override(
+            s,
+            din(&serde_json::to_vec(&syntax_req).unwrap()),
+        ));
         assert_eq!(
             v["data"],
             serde_json::json!({"result":"rejected","code":"SYNTAX"})
         );
         // utterance_id is required (02 §2.1 / 03 §4.2)
+        let no_uid = serde_json::json!({
+            "code_line": "YES",
+            "contract": sample_intent_contract(),
+            "utterance_mono_ms": 1,
+            "ref_frame_seq": 1
+        });
         let v = take(dc_validate_override(
             s,
-            din(br#"{"code_line":"YES","contract":{},"utterance_mono_ms":1,"ref_frame_seq":1}"#),
+            din(&serde_json::to_vec(&no_uid).unwrap()),
         ));
         assert_eq!(v["error"]["code"], "E_SCHEMA", "{v}");
         dc_session_free(s);
@@ -310,9 +345,17 @@ fn unknown_fields_are_e_schema() {
             din(br#"{"now_mono_ms":1,"events":[{"at_mono_ms":1,"at_mono_ms":2,"kind":"low_memory"}]}"#),
         ));
         assert_eq!(v["error"]["code"], "E_SCHEMA", "{v}");
+        let extra_ovr = serde_json::json!({
+            "code_line": "YES",
+            "contract": sample_intent_contract(),
+            "utterance_id": "u1",
+            "utterance_mono_ms": 1,
+            "ref_frame_seq": 1,
+            "raw_text": "x"
+        });
         let v = take(dc_validate_override(
             s,
-            din(br#"{"code_line":"YES","contract":{},"utterance_id":"u1","utterance_mono_ms":1,"ref_frame_seq":1,"raw_text":"x"}"#),
+            din(&serde_json::to_vec(&extra_ovr).unwrap()),
         ));
         assert_eq!(v["error"]["code"], "E_SCHEMA", "{v}");
         dc_session_free(s);
@@ -812,7 +855,17 @@ fn p3_history_and_bmk_through_c_abi() {
         // L3 BMK while speaking -> bookmarked + next tick emits save_for_later{poi-castle, bmk}
         let bmk_req = serde_json::json!({
             "code_line": "BMK\n",
-            "contract": {},
+            "contract": {
+                "schema_version": 1,
+                "intent_contract_id": "ic-bmk",
+                "route_key": committed["data"]["route_key"],
+                "profile": {
+                    "right_turn_penalty_permille": 1000,
+                    "narrow_road_penalty_permille": 1000,
+                    "merge_penalty_permille": 1000,
+                    "max_detour_ratio_permille": null
+                }
+            },
             "utterance_id": "u-bmk",
             "utterance_mono_ms": 1_500,
             "ref_frame_seq": o1["data"]["horizon"]["frame_seq"]
@@ -941,6 +994,121 @@ fn p1_voice_guidance_through_c_abi() {
             tok.contains(":5:0:0:now:"),
             "token must carry rev 5 and maneuver id: {tok}"
         );
+        dc_session_free(s);
+    }
+}
+
+/// schema/fixtures/{valid,invalid}/intent-contract.*.json: dc_validate_override accepts
+/// every valid IntentContract (matching route -> Applied, differing route -> STALE_REVISION)
+/// and rejects every invalid fixture (including `through_ref`, `current_l3_weights`,
+/// `current_detour`, `is_driving`, missing `route_key`, out-of-range profile) plus `{}` with
+/// `E_SCHEMA`.
+#[test]
+fn intent_contract_fixtures_agree_with_dc_validate_override() {
+    unsafe {
+        let mut s = ptr::null_mut();
+        let bundle: Value = serde_json::from_slice(
+            &std::fs::read(schema_fixture_dir("valid").join("route-bundle.min.json")).unwrap(),
+        )
+        .unwrap();
+        let mut loaded_rk = bundle["route_key"].clone();
+        loaded_rk["route_revision"] = "1".into();
+        let cfg = serde_json::json!({
+            "resume": {
+                "route_bundle": bundle,
+                "route_key": loaded_rk,
+            }
+        });
+        assert_eq!(
+            take(dc_session_new(
+                din(&serde_json::to_vec(&cfg).unwrap()),
+                &mut s,
+            ))["ok"],
+            true
+        );
+
+        let mut seen_valid = 0;
+        let mut seen_invalid = 0;
+        for (kind, want_ok) in [("valid", true), ("invalid", false)] {
+            let mut files: Vec<_> = std::fs::read_dir(schema_fixture_dir(kind))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("intent-contract.")
+                })
+                .collect();
+            files.sort();
+            for p in files {
+                let contract: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+                let req = serde_json::json!({
+                    "code_line": "OVR rc=H",
+                    "contract": contract,
+                    "utterance_id": "u-ic",
+                    "utterance_mono_ms": 1_000,
+                    "ref_frame_seq": 0
+                });
+                let v = take(dc_validate_override(
+                    s,
+                    din(&serde_json::to_vec(&req).unwrap()),
+                ));
+                if want_ok {
+                    seen_valid += 1;
+                    assert_eq!(v["ok"], true, "{} -> {v}", p.display());
+                    // Fixture route_key differs from loaded route-bundle.min -> STALE_REVISION
+                    assert_eq!(v["data"]["result"], "rejected", "{} -> {v}", p.display());
+                    assert_eq!(
+                        v["data"]["code"],
+                        "STALE_REVISION",
+                        "{} -> {v}",
+                        p.display()
+                    );
+                } else {
+                    seen_invalid += 1;
+                    assert_eq!(v["ok"], false, "{} -> {v}", p.display());
+                    assert_eq!(v["error"]["code"], "E_SCHEMA", "{} -> {v}", p.display());
+                }
+            }
+        }
+        assert!(seen_valid >= 3, "{seen_valid}");
+        assert!(seen_invalid >= 15, "{seen_invalid}");
+
+        // Matching route_key with valid contract -> Applied, intent_contract_id propagated
+        let mut matching = serde_json::from_slice::<Value>(
+            &std::fs::read(schema_fixture_dir("valid").join("intent-contract.min.json")).unwrap(),
+        )
+        .unwrap();
+        matching["route_key"] = loaded_rk.clone();
+        let ok_req = serde_json::json!({
+            "code_line": "OVR rc=H",
+            "contract": matching,
+            "utterance_id": "u-ok",
+            "utterance_mono_ms": 1_000,
+            "ref_frame_seq": 0
+        });
+        let ok_v = take(dc_validate_override(
+            s,
+            din(&serde_json::to_vec(&ok_req).unwrap()),
+        ));
+        assert_eq!(ok_v["ok"], true, "{ok_v}");
+        assert_eq!(ok_v["data"]["result"], "applied", "{ok_v}");
+        assert_eq!(ok_v["data"]["override"]["intent_contract_id"], "ic-1");
+
+        // Empty `{}` contract is no longer accepted -> E_SCHEMA
+        let empty_req = serde_json::json!({
+            "code_line": "YES",
+            "contract": {},
+            "utterance_id": "u-empty",
+            "utterance_mono_ms": 1_000,
+            "ref_frame_seq": 0
+        });
+        let empty_v = take(dc_validate_override(
+            s,
+            din(&serde_json::to_vec(&empty_req).unwrap()),
+        ));
+        assert_eq!(empty_v["error"]["code"], "E_SCHEMA", "{empty_v}");
 
         dc_session_free(s);
     }

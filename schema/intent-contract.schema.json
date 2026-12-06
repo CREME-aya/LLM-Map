@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://slm-map.invalid/schema/intent-contract.schema.json",
+  "title": "IntentContract (v1)",
+  "description": "Contract passed by Kotlin into dc_validate_override (03 §4.2). Carries only what Kotlin owns (L2 profile_weights from SQLite and the observed route_key). Session state (driving status, active L3 weights, active detour) is owned by Rust and forbidden on the wire. through_ref is excluded in Phase 1 (returns E_SCHEMA). additionalProperties:false on every level.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "intent_contract_id",
+    "route_key",
+    "profile"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "intent_contract_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "route_key": {
+      "$ref": "common.schema.json#/$defs/RouteKey"
+    },
+    "profile": {
+      "$ref": "#/$defs/IntentProfile"
+    }
+  },
+  "$defs": {
+    "IntentProfile": {
+      "description": "L2 profile_weights snapshot from SQLite (03 §5). Ranges match the DDL CHECK constraints: *_penalty_permille in 250..=4000, max_detour_ratio_permille in 1000..=1350 or null.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "right_turn_penalty_permille",
+        "narrow_road_penalty_permille",
+        "merge_penalty_permille",
+        "max_detour_ratio_permille"
+      ],
+      "properties": {
+        "right_turn_penalty_permille": {
+          "type": "integer",
+          "minimum": 250,
+          "maximum": 4000
+        },
+        "narrow_road_penalty_permille": {
+          "type": "integer",
+          "minimum": 250,
+          "maximum": 4000
+        },
+        "merge_penalty_permille": {
+          "type": "integer",
+          "minimum": 250,
+          "maximum": 4000
+        },
+        "max_detour_ratio_permille": {
+          "type": ["integer", "null"],
+          "minimum": 1000,
+          "maximum": 1350
+        }
+      }
+    }
+  }
+}
