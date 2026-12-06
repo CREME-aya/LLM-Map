@@ -158,7 +158,7 @@ Rust は IO・スレッド・時計を持たない（[ADR-0008](../adr/0008-dc-t
 
 - **1 本の actor**: `dc_*` の呼び出しはすべて、1 本のスレッド（単一スレッドのコルーチン dispatcher）で順に行う。Valhalla の探索、TTS、ASR、`:inference` は別スレッド・別プロセスで動き、結果は actor へのメッセージとして戻す。`dc_*` を actor 以外から呼ばない。
 - **イベントの作り方**: 外から来たもの（Fix、`tts_*`、`asr_*`、`override_ready`、`user_tap`、熱、音声フォーカス、通話、探索の終わり、同意）は、**起きた時点** の `SystemClock.elapsedRealtimeNanos()/1e6` を `at_mono_ms` に付けて actor の受信箱に入れる。次の `dc_tick` で、受信箱の中身を `at_mono_ms` の昇順（同じ値なら届いた順）に並べて渡す。Fix の数値は渡す前に整数へ丸める（§3.1）。
-- **`dc_tick` を呼ぶとき**: (1) Fix が届いたとき、(2) イベントが届いたとき（届いた直後にまとめて 1 回）、(3) 前回の出力の `next_wake_mono_ms` になったとき（タイマーは 1 本だけで、tick のたびに張り直す。`null` なら張らない）。これ以外の定期的な呼び出しはしない（画面の距離は Fix で変わるので不要）。`now_mono_ms` は **呼び出した時点の時計の値** で、渡すイベントの `at_mono_ms` の最大値以上にする。
+- **`dc_tick` を呼ぶとき**: (1) Fix が届いたとき、(2) イベントが届いたとき（届いた直後にまとめて 1 回）、(3) 前回の出力の `next_wake_mono_ms` になったとき（タイマーは 1 本だけで、tick のたびに張り直す。`null` なら張らない）。これ以外の定期的な呼び出しはしない（画面の距離は Fix で変わるので不要）。**たまった Fix は間引かず**、`at_mono_ms` の順に 1 つずつ `dc_tick` に渡す（位置合わせの連続カウントや「走り出した」の判定が Fix の数に依るため。暫定）。`now_mono_ms` は **呼び出した時点の時計の値** で、渡すイベントの `at_mono_ms` の最大値以上にする。
 - **出力の実行**（`TickOutput` の順に、同じ tick の中で処理する）:
   - `voice_cmds`: 単一の TTS キューへ。`stop` は即時に行い、`onStop` を待たずに次の P1 を出してよい（[05 §5](05-inference-tier-and-audio.md)）。`speak` の `template_id` は画面と同じテンプレートで文にし、`content_ref` は歴史パックの文を読む。
   - `ui_cmds`: 画面の状態に反映するだけ。`horizon` は単一ソース（§1）で、`ui_cmds` と重ねない。
@@ -168,6 +168,8 @@ Rust は IO・スレッド・時計を持たない（[ADR-0008](../adr/0008-dc-t
   - `dc_session_new` に任意の `resume{route_bundle, route_key}` を渡し、走行中の経路を **渡された版のまま** 読み込む（版を上げると画面の操作 ID が変わるため。`resume` は版を付け直さない唯一の入口）。`route_bundle` は、C++ から受け取ったままの本体（`route_revision: "0"`）でも、Rust が版を付けたあとの本体（`route_revision` が `resume.route_key` と同じ）でも受け付ける。作り直したあとの通常の `dc_route_commit` は、引き継いだ版 + 1 を付ける。位置合わせは `uncertain` から始める。
   - 作り直した直後に、同意（`history_consent`）・通話・音声フォーカス・熱の **今の状態** をイベントとして一度送り直す。
   - 引き継がないもの：P3 で話した記録、回避チップを試した交差点、保留中の結果。同じ POI をもう一度話すことがあり得るが PoC では許し、件数を Gate 7 で記録する。
+  - 「続けて」の数え直しは、作り直したあとの **通常の `dc_tick` が 1 回成功した時点**（暫定）。
+  - Kotlin 側の **停車の判定は、速度 0.5 m/s 未満**（暫定）。「Google Maps で開く」を出す時機などに使う、Kotlin だけの判定で、Rust の「走り出した」（8 km/h 以上が 3 秒、[07 §1](07-parameters-and-poc-gates.md)）やソフトモードの解除条件（[01 §4](01-product-and-ux.md)）とは別のもの。
   - 2 回続けて `E_PANIC` になったら作り直しをやめ、停車したときに「Google Maps で開く」を出す（[07 §2.6](07-parameters-and-poc-gates.md) の Gate 0 と同じ退路）。
 - **ライフサイクル**: 案内を始めるときに `dc_session_new(SessionConfig)`（値の正本は [07 §1](07-parameters-and-poc-gates.md)）、終えるときに `dc_session_free`。GPX のリプレイでは、Fix とイベントを記録どおりの `at_mono_ms` で同じ順に入れ、時計は記録の値を使う（決定論のテストのため）。
 
