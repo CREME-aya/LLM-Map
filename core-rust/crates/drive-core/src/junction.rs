@@ -41,22 +41,22 @@
 #![deny(clippy::float_arithmetic, clippy::cast_precision_loss)]
 
 pub use contracts::horizon::JunctionClass;
-use contracts::horizon::{Arrow, Evidence, EvidenceKind, Maneuver};
+use contracts::horizon::{Arrow, Crossing, Evidence, EvidenceKind, Maneuver, Protection, Signal};
 
 /// Narrow road threshold (03 §3.2: "狭い対面道路（暫定基準 4.0 m 未満）", provisional).
 pub const NARROW_WIDTH_MM: u64 = 4_000;
 
-fn value_is(e: &Evidence, kinds: &[EvidenceKind], value: &str) -> bool {
-    kinds.contains(&e.kind) && e.value.as_ref().and_then(|v| v.as_str()) == Some(value)
+fn value_is<T: PartialEq>(e: &Evidence<T>, kinds: &[EvidenceKind], value: T) -> bool {
+    kinds.contains(&e.kind) && e.value.as_ref() == Some(&value)
 }
 
 /// `value` is established for a value on the safe side: confirmed only.
-fn confirmed(e: &Evidence, value: &str) -> bool {
+fn confirmed<T: PartialEq>(e: &Evidence<T>, value: T) -> bool {
     value_is(e, &[EvidenceKind::Confirmed], value)
 }
 
 /// `value` is established for a value on the dangerous side: confirmed or inferred.
-fn confirmed_or_inferred(e: &Evidence, value: &str) -> bool {
+fn confirmed_or_inferred<T: PartialEq>(e: &Evidence<T>, value: T) -> bool {
     value_is(e, &[EvidenceKind::Confirmed, EvidenceKind::Inferred], value)
 }
 
@@ -70,11 +70,11 @@ fn right_hand(a: Arrow) -> bool {
 /// Crosses oncoming traffic (see module docs): `across_oncoming` confirmed or inferred;
 /// otherwise unless a confirmed "no crossing" rules it out, a right-hand arrow crosses.
 fn crosses_oncoming(m: &Maneuver) -> bool {
-    if confirmed_or_inferred(&m.crossing, "across_oncoming") {
+    if confirmed_or_inferred(&m.crossing, Crossing::AcrossOncoming) {
         return true;
     }
-    let ruled_out =
-        confirmed(&m.crossing, "no_crossing") || confirmed(&m.crossing, "not_applicable");
+    let ruled_out = confirmed(&m.crossing, Crossing::NoCrossing)
+        || confirmed(&m.crossing, Crossing::NotApplicable);
     !ruled_out && right_hand(m.arrow)
 }
 
@@ -84,12 +84,12 @@ fn crossing_class(m: &Maneuver) -> Option<JunctionClass> {
     }
     Some(if m.arrow == Arrow::Arrive {
         JunctionClass::RightEntry
-    } else if confirmed_or_inferred(&m.approach_signal, "absent")
-        || confirmed_or_inferred(&m.right_turn_protection, "unprotected")
+    } else if confirmed_or_inferred(&m.approach_signal, Signal::Absent)
+        || confirmed_or_inferred(&m.right_turn_protection, Protection::Unprotected)
     {
         JunctionClass::RightUnprotected
-    } else if confirmed(&m.approach_signal, "present") {
-        if confirmed(&m.right_turn_protection, "protected") {
+    } else if confirmed(&m.approach_signal, Signal::Present) {
+        if confirmed(&m.right_turn_protection, Protection::Protected) {
             JunctionClass::RightProtected
         } else {
             JunctionClass::RightSignalUnknownProtection

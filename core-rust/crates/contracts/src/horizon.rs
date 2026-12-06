@@ -106,18 +106,45 @@ pub enum UnknownReason {
     VersionMismatch,
 }
 
+/// `Crossing` (04 §2): `not_applicable | across_oncoming | no_crossing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Crossing {
+    NotApplicable,
+    AcrossOncoming,
+    NoCrossing,
+}
+
+/// `Signal` (04 §2): `present | absent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    Present,
+    Absent,
+}
+
+/// `Protection` (04 §2): `protected | unprotected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protection {
+    Protected,
+    Unprotected,
+}
+
 /// `Evidence<T>` (04 §2) in the flattened form of common.schema.json, tagged by `kind`:
-/// - `confirmed { value, source_ref, observed_at? }`
-/// - `inferred  { value, rule_id, source_refs[] }`
+/// - `confirmed { value: T, source_ref, observed_at? }`
+/// - `inferred  { value: T, rule_id, source_refs[] }`
 /// - `unknown   { reason }`
 ///
-/// Each kind takes exactly its own fields (others are rejected). Rust passes it through:
-/// `value` (and `observed_at`, whose type 04 §2 does not define yet) is kept as JSON.
+/// Each kind takes exactly its own fields (others — including explicit `null` — are rejected).
+/// Defaults to `T = serde_json::Value` for unconstrained `common.schema.json#/$defs/Evidence`
+/// uses (`CandidateFacts`, width fields); typed uses (e.g. `Evidence<Crossing>`) enforce the
+/// value enum at deserialization time.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Evidence {
+pub struct Evidence<T = serde_json::Value> {
     pub kind: EvidenceKind,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub value: Option<serde_json::Value>,
+    pub value: Option<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,59 +157,98 @@ pub struct Evidence {
     pub reason: Option<UnknownReason>,
 }
 
-impl<'de> Deserialize<'de> for Evidence {
+fn some_json<'de, D: Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Evidence<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Raw {
             kind: EvidenceKind,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "some_json")]
             value: Option<serde_json::Value>,
-            #[serde(default)]
-            source_ref: Option<String>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "some_json")]
+            source_ref: Option<serde_json::Value>,
+            #[serde(default, deserialize_with = "some_json")]
             observed_at: Option<serde_json::Value>,
-            #[serde(default)]
-            rule_id: Option<String>,
-            #[serde(default)]
-            source_refs: Option<Vec<String>>,
-            #[serde(default)]
-            reason: Option<UnknownReason>,
+            #[serde(default, deserialize_with = "some_json")]
+            rule_id: Option<serde_json::Value>,
+            #[serde(default, deserialize_with = "some_json")]
+            source_refs: Option<serde_json::Value>,
+            #[serde(default, deserialize_with = "some_json")]
+            reason: Option<serde_json::Value>,
         }
         let r = Raw::deserialize(d)?;
         let has_value = r.value.is_some();
         let confirmed_fields = r.source_ref.is_some() || r.observed_at.is_some();
         let inferred_fields = r.rule_id.is_some() || r.source_refs.is_some();
-        let ok = match r.kind {
+        match r.kind {
             EvidenceKind::Confirmed => {
-                has_value && r.source_ref.is_some() && !inferred_fields && r.reason.is_none()
+                if !has_value || r.source_ref.is_none() || inferred_fields || r.reason.is_some() {
+                    return Err(D::Error::custom(
+                        "Evidence: confirmed needs {value, source_ref, observed_at?} only",
+                    ));
+                }
+                let value = T::deserialize(r.value.unwrap()).map_err(D::Error::custom)?;
+                let source_ref =
+                    String::deserialize(r.source_ref.unwrap()).map_err(D::Error::custom)?;
+                Ok(Evidence {
+                    kind: EvidenceKind::Confirmed,
+                    value: Some(value),
+                    source_ref: Some(source_ref),
+                    observed_at: r.observed_at,
+                    rule_id: None,
+                    source_refs: None,
+                    reason: None,
+                })
             }
             EvidenceKind::Inferred => {
-                has_value
-                    && r.rule_id.is_some()
-                    && r.source_refs.is_some()
-                    && !confirmed_fields
-                    && r.reason.is_none()
+                if !has_value
+                    || r.rule_id.is_none()
+                    || r.source_refs.is_none()
+                    || confirmed_fields
+                    || r.reason.is_some()
+                {
+                    return Err(D::Error::custom(
+                        "Evidence: inferred needs {value, rule_id, source_refs} only",
+                    ));
+                }
+                let value = T::deserialize(r.value.unwrap()).map_err(D::Error::custom)?;
+                let rule_id = String::deserialize(r.rule_id.unwrap()).map_err(D::Error::custom)?;
+                let source_refs =
+                    Vec::<String>::deserialize(r.source_refs.unwrap()).map_err(D::Error::custom)?;
+                Ok(Evidence {
+                    kind: EvidenceKind::Inferred,
+                    value: Some(value),
+                    source_ref: None,
+                    observed_at: None,
+                    rule_id: Some(rule_id),
+                    source_refs: Some(source_refs),
+                    reason: None,
+                })
             }
             EvidenceKind::Unknown => {
-                r.reason.is_some() && !has_value && !confirmed_fields && !inferred_fields
+                if r.reason.is_none() || has_value || confirmed_fields || inferred_fields {
+                    return Err(D::Error::custom(
+                        "Evidence: unknown needs {reason} only (no value or other fields)",
+                    ));
+                }
+                let reason =
+                    UnknownReason::deserialize(r.reason.unwrap()).map_err(D::Error::custom)?;
+                Ok(Evidence {
+                    kind: EvidenceKind::Unknown,
+                    value: None,
+                    source_ref: None,
+                    observed_at: None,
+                    rule_id: None,
+                    source_refs: None,
+                    reason: Some(reason),
+                })
             }
-        };
-        if !ok {
-            return Err(serde::de::Error::custom(
-                "Evidence: confirmed needs {value, source_ref, observed_at?}; \
-                 inferred needs {value, rule_id, source_refs}; unknown needs {reason} only",
-            ));
         }
-        Ok(Evidence {
-            kind: r.kind,
-            value: r.value,
-            source_ref: r.source_ref,
-            observed_at: r.observed_at,
-            rule_id: r.rule_id,
-            source_refs: r.source_refs,
-            reason: r.reason,
-        })
     }
 }
 
@@ -200,9 +266,9 @@ pub struct Maneuver {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_ref: Option<String>,
     pub side_of_traffic: SideOfTraffic,
-    pub crossing: Evidence,
-    pub approach_signal: Evidence,
-    pub right_turn_protection: Evidence,
+    pub crossing: Evidence<Crossing>,
+    pub approach_signal: Evidence<Signal>,
+    pub right_turn_protection: Evidence<Protection>,
     pub approach_width_mm: Evidence,
     pub departure_width_mm: Evidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]

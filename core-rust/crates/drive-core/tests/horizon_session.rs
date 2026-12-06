@@ -557,12 +557,12 @@ fn last_junction_expires_after_either_inclusive_limit() {
     let mut b = main_line();
     let m = &mut b.legs[0].maneuvers[0];
     m.arrow = Arrow::Right;
-    let evidence = |value| {
+    fn evidence<T: serde::de::DeserializeOwned>(value: &str) -> contracts::horizon::Evidence<T> {
         serde_json::from_value(
             serde_json::json!({"kind":"confirmed","value":value,"source_ref":"test"}),
         )
         .unwrap()
-    };
+    }
     m.approach_signal = evidence("absent");
     m.crossing = evidence("across_oncoming");
     let anchor = m.anchor.along_route_cm;
@@ -667,12 +667,12 @@ type JunctionEvidence = (&'static str, &'static str, &'static str);
 /// (`right_protected` is a complex-window trigger, team decision 2026-11-26).
 #[test]
 fn ordinary_junctions_create_no_refs_but_keep_p1_deadlines() {
-    let ev = |value: &str| -> contracts::horizon::Evidence {
+    fn ev<T: serde::de::DeserializeOwned>(value: &str) -> contracts::horizon::Evidence<T> {
         serde_json::from_value(
             serde_json::json!({"kind":"confirmed","value":value,"source_ref":"test"}),
         )
         .unwrap()
-    };
+    }
     let cases: Vec<(&str, Arrow, Option<JunctionEvidence>)> = vec![
         ("left", Arrow::Left, None),
         ("slight_left", Arrow::SlightLeft, None),

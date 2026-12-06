@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 const BASE_LON: i32 = 1_390_000_000;
 const BASE_LAT: i32 = 350_000_000;
 
-fn ev(kind: &str, value: Value) -> Evidence {
+fn ev<T: serde::de::DeserializeOwned>(kind: &str, value: Value) -> Evidence<T> {
     let mut m = serde_json::Map::new();
     m.insert("kind".into(), json!(kind));
     match kind {

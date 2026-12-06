@@ -185,6 +185,55 @@
         }
       ]
     },
+    "Crossing": {
+      "description": "04 §2 Crossing enum for Maneuver.crossing.",
+      "enum": [
+        "not_applicable",
+        "across_oncoming",
+        "no_crossing"
+      ]
+    },
+    "Signal": {
+      "description": "04 §2 Signal enum for Maneuver.approach_signal.",
+      "enum": [
+        "present",
+        "absent"
+      ]
+    },
+    "Protection": {
+      "description": "04 §2 Protection enum for Maneuver.right_turn_protection.",
+      "enum": [
+        "protected",
+        "unprotected"
+      ]
+    },
+    "CrossingEvidence": {
+      "description": "Evidence<Crossing> (04 §2): confirmed/inferred value must be Crossing; unknown has no value.",
+      "$ref": "common.schema.json#/$defs/Evidence",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/Crossing"
+        }
+      }
+    },
+    "SignalEvidence": {
+      "description": "Evidence<Signal> (04 §2): confirmed/inferred value must be Signal; unknown has no value.",
+      "$ref": "common.schema.json#/$defs/Evidence",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/Signal"
+        }
+      }
+    },
+    "ProtectionEvidence": {
+      "description": "Evidence<Protection> (04 §2): confirmed/inferred value must be Protection; unknown has no value.",
+      "$ref": "common.schema.json#/$defs/Evidence",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/Protection"
+        }
+      }
+    },
     "Maneuver": {
       "type": "object",
       "additionalProperties": false,
@@ -223,13 +272,13 @@
           "const": "left"
         },
         "crossing": {
-          "$ref": "common.schema.json#/$defs/Evidence"
+          "$ref": "#/$defs/CrossingEvidence"
         },
         "approach_signal": {
-          "$ref": "common.schema.json#/$defs/Evidence"
+          "$ref": "#/$defs/SignalEvidence"
         },
         "right_turn_protection": {
-          "$ref": "common.schema.json#/$defs/Evidence"
+          "$ref": "#/$defs/ProtectionEvidence"
         },
         "approach_width_mm": {
           "$ref": "common.schema.json#/$defs/Evidence"
