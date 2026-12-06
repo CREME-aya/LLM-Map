@@ -45,7 +45,7 @@
 //! voice preannouncement about 60 s before
 //! (max 5 per trip; no voice scheduler yet), skipping spots accepted in the pre-departure
 //! comparison (item 4; that state is not passed to Rust), `avoided.narrow_m` (the bundle has no narrow length: 0 for now),
-//! `profile_weights.max_detour_ratio` (03 §5) and the `dt=T` tight factor while driving.
+//! `profile_weights.max_detour_ratio` (03 §5).
 //! (a) only sees `alt_facts.junctions`: a pair the alternative passes but C++ does not list
 //! there is not caught (docs say "the alternative's edge sequence"; `CandidateFacts` has none).
 #![deny(clippy::float_arithmetic, clippy::cast_precision_loss)]
@@ -199,6 +199,8 @@ pub struct OverrideUndoMeta {
     pub new_l3_weights: Weights,
     pub prev_detour: Detour,
     pub new_detour: Detour,
+    pub prev_detour_expires_at_mono_ms: Option<u64>,
+    pub new_detour_expires_at_mono_ms: Option<u64>,
 }
 
 /// Consent given (`commit` issued), the avoid / override route not loaded yet.
@@ -476,6 +478,7 @@ pub fn build_offer(
     facts: &CandidateFacts,
     base: &CandidateFacts,
     policy: &DetourPolicy,
+    tight: bool,
 ) -> Result<AvoidOffer, AvoidDeclineReason> {
     if facts.graph_version != graph_version || base.graph_version != graph_version {
         return Err(AvoidDeclineReason::GraphMismatch);
@@ -484,7 +487,7 @@ pub fn build_offer(
         return Err(AvoidDeclineReason::NotLegalOrComplete);
     }
     check_alternative(target, facts, base)?;
-    if !policy.within(target.base_eta_ms, facts.eta_ms, false) {
+    if !policy.within(target.base_eta_ms, facts.eta_ms, tight) {
         return Err(AvoidDeclineReason::OverDetourCap);
     }
     let delta = i64::try_from(facts.eta_ms)

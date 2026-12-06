@@ -19,7 +19,7 @@ use contracts::tick::{
     VoicePriority,
 };
 use contracts::{ErrorCode, RouteKey, U64Str};
-use drive_core::avoid::OVERRIDE_NO_ROUTE_TEMPLATE_ID;
+use drive_core::avoid::{UndoState, OVERRIDE_NO_ROUTE_TEMPLATE_ID};
 use drive_core::session::OverrideState;
 use drive_core::{Session, SessionConfig};
 use serde_json::{json, Value};
@@ -1262,4 +1262,593 @@ fn override_commit_retains_divergence_and_weights_after_expired_undo() {
     assert_eq!(*s2.active_l3_weights(), Weights::default());
     let o_voice = tick(&mut s2, 18_600, None, vec![]);
     assert!(has_no_route_voice(&o_voice));
+}
+
+#[test]
+fn outstanding_override_commit_cancelled_on_off_route_and_refused_when_not_tracking() {
+    // Case A: consent emits Commit, then 3 off-route fixes arrive before dc_route_commit.
+    // Core cancels the outstanding override commit and rejects any late dc_route_commit.
+    let (mut s, orig, rk, req_id, oid) = ready_override("OVR rc=H");
+    let base = make_facts(&rk.graph_version, 600_000, 1);
+    let alt = make_facts(&rk.graph_version, 600_000, 0);
+    assert!(matches!(
+        s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: req_id.clone(),
+            now_mono_ms: 10_600,
+            alt_facts: alt.clone(),
+            base_facts: base.clone(),
+        }),
+        AvoidOfferEvalResult::OverrideOffered { .. }
+    ));
+    tick(&mut s, 10_700, None, vec![]);
+    let o_yes = tick(
+        &mut s,
+        11_000,
+        None,
+        vec![json!({
+            "at_mono_ms": 11_000,
+            "kind": "user_tap",
+            "target_id": oid,
+            "action": "confirm"
+        })],
+    );
+    assert!(o_yes
+        .planner_cmds
+        .iter()
+        .any(|c| matches!(c, PlannerCmd::Commit { req_id: r, .. } if *r == req_id)));
+
+    let mut cancelled = false;
+    for (i, t) in [11_500u64, 12_000, 12_500].into_iter().enumerate() {
+        let o = tick(
+            &mut s,
+            t,
+            Some(fix_xy(&orig, t, START_X + 1_000 * i as i64, 10_000)),
+            vec![],
+        );
+        if o.planner_cmds.contains(&PlannerCmd::CancelCommit {
+            req_id: req_id.clone(),
+        }) {
+            cancelled = true;
+        }
+    }
+    assert!(
+        cancelled,
+        "3rd off-route fix must cancel outstanding override commit"
+    );
+    assert_eq!(*s.undo_state(), UndoState::None);
+    assert!(s.issued_commits().next().is_none());
+    let err = s
+        .route_commit(&RouteCommitRequest {
+            req_id,
+            expected_route_key: Some(rk.clone()),
+            bundle: alt_line(&orig),
+        })
+        .expect_err("late override route_commit after off-route must fail");
+    assert_eq!(err.code, ErrorCode::Stale);
+    assert_eq!(s.route().unwrap().route_key, rk);
+
+    // Case B: consent emits Commit, then alignment goes stale (Uncertain) before dc_route_commit.
+    // Even though progress_cm() still holds the last pre-divergence position, route_commit refuses.
+    let orig2 = main_line();
+    let mut s2 = Session::new(SessionConfig::default()); // fix_stale_ms = 2_500
+    s2.record_plan_ok_for_test("p-init", orig2.route_key.clone());
+    let rk2 = s2
+        .route_commit(&RouteCommitRequest {
+            req_id: "p-init".into(),
+            expected_route_key: None,
+            bundle: orig2.clone(),
+        })
+        .unwrap()
+        .route_key;
+    let o_init = tick(
+        &mut s2,
+        10_000,
+        Some(fix_x(&orig2, 10_000, START_X)),
+        vec![],
+    );
+    let seq2 = o_init.horizon.unwrap().frame_seq;
+    let ValidateOverrideResult::Applied {
+        override_id: oid2, ..
+    } = s2
+        .validate_override(ovr_req("OVR rc=H", 10_000, seq2, json!({"route_key": rk2})))
+        .unwrap()
+    else {
+        panic!("expected Applied");
+    };
+    let o_start2 = tick(&mut s2, 10_100, None, vec![]);
+    let req_id2 = o_start2
+        .planner_cmds
+        .iter()
+        .find_map(|c| match c {
+            PlannerCmd::Start {
+                req_id,
+                priority: SearchPriority::Override,
+                ..
+            } => Some(req_id.clone()),
+            _ => None,
+        })
+        .expect("override start");
+    tick(
+        &mut s2,
+        10_500,
+        None,
+        vec![search_finished_ev(10_500, &req_id2, &rk2)],
+    );
+    assert!(matches!(
+        s2.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: req_id2.clone(),
+            now_mono_ms: 10_600,
+            alt_facts: alt,
+            base_facts: base,
+        }),
+        AvoidOfferEvalResult::OverrideOffered { .. }
+    ));
+    tick(&mut s2, 10_700, None, vec![]);
+    tick(
+        &mut s2,
+        11_000,
+        None,
+        vec![json!({
+            "at_mono_ms": 11_000,
+            "kind": "user_tap",
+            "target_id": oid2,
+            "action": "confirm"
+        })],
+    );
+    // Advance past default fix_stale_ms (2_500 ms after last fix at 10_000) -> Uncertain
+    tick(&mut s2, 12_501, None, vec![]);
+    assert_eq!(s2.horizon_status(12_501), Some(HorizonStatus::Uncertain));
+    let err2 = s2
+        .route_commit(&RouteCommitRequest {
+            req_id: req_id2,
+            expected_route_key: Some(rk2.clone()),
+            bundle: alt_line(&orig2),
+        })
+        .expect_err("override route_commit while Uncertain must fail");
+    assert_eq!(err2.code, ErrorCode::Stale);
+    assert_eq!(s2.route().unwrap().route_key, rk2);
+    assert_eq!(*s2.undo_state(), UndoState::None);
+    assert!(s2.issued_commits().next().is_none());
+    let o_voice = tick(&mut s2, 12_600, None, vec![]);
+    assert!(has_no_route_voice(&o_voice));
+}
+
+/// Helper: starts a session with `avoid_chip_lookahead = true`, commits `OVR rc=H dt=T`
+/// (utterance at t = 10_000, expires_at_mono_ms = 40_000), and returns
+/// `(session, orig, alt_route_key, override_id, undo_req_id)`.
+fn commit_tight_override_session(
+    fix_stale_ms: u64,
+) -> (Session, RouteBundle, RouteKey, String, String) {
+    let mut orig = main_line();
+    // Add an ordinary left-turn maneuver at 3.0 km (ordinal 2) and turn the 3.5 km maneuver
+    // (ordinal 3) into a second unprotected right turn. Because ordinal 3 is beyond the
+    // first 3 upcoming maneuvers AND > 120 s from START_X, it is NOT tried at START_X,
+    // leaving it fresh for avoid-chip verification after undo (#22) or after Tight expiry.
+    let crossing = orig.legs[0].maneuvers[1].crossing.clone();
+    let approach_signal = orig.legs[0].maneuvers[1].approach_signal.clone();
+    let mut extra_left = orig.legs[0].maneuvers[2].clone();
+    extra_left.anchor.leg_shape_index = 30;
+    extra_left.anchor.along_route_cm = 300_001;
+    let m_right2 = &mut orig.legs[0].maneuvers[2];
+    m_right2.arrow = Arrow::Right;
+    m_right2.crossing = crossing;
+    m_right2.approach_signal = approach_signal;
+    orig.legs[0].maneuvers.insert(2, extra_left);
+    for (i, m) in orig.legs[0].maneuvers.iter_mut().enumerate() {
+        m.id.ordinal = i as u32;
+    }
+    let cfg = SessionConfig {
+        avoid_chip_lookahead: true,
+        fix_stale_ms,
+        ..Default::default()
+    };
+    let mut s = Session::new(cfg);
+    s.record_plan_ok_for_test("plan-1", orig.route_key.clone());
+    let rk = s
+        .route_commit(&RouteCommitRequest {
+            req_id: "plan-1".into(),
+            expected_route_key: None,
+            bundle: orig.clone(),
+        })
+        .unwrap()
+        .route_key;
+    // Start tracking at START_X; avoid-chip lookahead triggers immediately for maneuver 1
+    // (within the first 3 upcoming maneuvers), occupying the single search slot.
+    let o_first = tick(&mut s, 10_000, Some(fix_x(&orig, 10_000, START_X)), vec![]);
+    let initial_chip_req = o_first
+        .planner_cmds
+        .iter()
+        .find_map(|c| match c {
+            PlannerCmd::Start {
+                req_id,
+                priority: SearchPriority::AvoidChip,
+                ..
+            } => Some(req_id.clone()),
+            _ => None,
+        })
+        .expect("initial avoid chip start");
+    let ValidateOverrideResult::Applied {
+        override_id,
+        expires_at_mono_ms,
+        ..
+    } = s
+        .validate_override(ovr_req(
+            "OVR rc=H dt=T",
+            10_000,
+            0,
+            json!({"route_key": rk}),
+        ))
+        .unwrap()
+    else {
+        panic!("expected Applied");
+    };
+    assert_eq!(expires_at_mono_ms, 40_000);
+    // Override preempts the running avoid chip (emits Cancel) and waits for its terminal
+    // search_finished{cancelled} before starting.
+    let o_preempt = tick(&mut s, 10_100, None, vec![]);
+    assert!(o_preempt.planner_cmds.contains(&PlannerCmd::Cancel {
+        req_id: initial_chip_req.clone()
+    }));
+    let o_start = tick(
+        &mut s,
+        10_200,
+        None,
+        vec![json!({
+            "at_mono_ms": 10_200,
+            "kind": "search_finished",
+            "req_id": initial_chip_req,
+            "route_key": rk,
+            "graph_version": rk.graph_version,
+            "outcome": "cancelled",
+            "engine_ms": 50
+        })],
+    );
+    let ovr_req_id = o_start
+        .planner_cmds
+        .iter()
+        .find_map(|c| match c {
+            PlannerCmd::Start {
+                req_id,
+                priority: SearchPriority::Override,
+                ..
+            } => Some(req_id.clone()),
+            _ => None,
+        })
+        .expect("override start");
+    tick(
+        &mut s,
+        10_500,
+        None,
+        vec![search_finished_ev(10_500, &ovr_req_id, &rk)],
+    );
+    let base = make_facts(&rk.graph_version, 600_000, 1);
+    let alt = make_facts(&rk.graph_version, 600_000, 0);
+    assert!(matches!(
+        s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: ovr_req_id.clone(),
+            now_mono_ms: 10_600,
+            alt_facts: alt,
+            base_facts: base,
+        }),
+        AvoidOfferEvalResult::OverrideOffered { .. }
+    ));
+    tick(&mut s, 10_700, None, vec![]);
+    let o_yes = tick(
+        &mut s,
+        11_000,
+        None,
+        vec![json!({
+            "at_mono_ms": 11_000,
+            "kind": "user_tap",
+            "target_id": override_id.clone(),
+            "action": "confirm"
+        })],
+    );
+    let undo_req_id = o_yes
+        .planner_cmds
+        .iter()
+        .find_map(|c| match c {
+            PlannerCmd::Commit {
+                undo_req_id: Some(u),
+                ..
+            } => Some(u.clone()),
+            _ => None,
+        })
+        .expect("undo_req_id");
+    // alt_line(&orig) keeps the 2.5 km right-turn maneuver shifted to along = 200_001 cm
+    // (total length 350_002 cm, eta 233_335 ms).
+    let rk2 = s
+        .route_commit(&RouteCommitRequest {
+            req_id: ovr_req_id,
+            expected_route_key: Some(rk),
+            bundle: alt_line(&orig),
+        })
+        .unwrap()
+        .route_key;
+    assert_eq!(s.active_detour(), Detour::Tight);
+    assert_eq!(s.active_detour_expires_at_mono_ms(), Some(40_000));
+    (s, orig, rk2, override_id, undo_req_id)
+}
+
+#[test]
+fn committed_tight_detour_applies_to_subsequent_avoid_offers_and_restores_on_undo() {
+    let (mut s, orig, rk2, override_id, undo_req_id) = commit_tight_override_session(100_000);
+
+    // Align on alt_line before divergence (x = 95_000 -> alt along = 45_000 cm; remaining
+    // ~203.3 s -> Standard cap ≈ 71.1 s, Tight cap ≈ 35.5 s). Avoid chip starts for maneuver 1.
+    let o_chip = tick(&mut s, 11_500, Some(fix_x(&orig, 11_500, 95_000)), vec![]);
+    let chip_req = o_chip
+        .planner_cmds
+        .iter()
+        .find_map(|c| match c {
+            PlannerCmd::Start {
+                req_id,
+                priority: SearchPriority::AvoidChip,
+                ..
+            } => Some(req_id.clone()),
+            _ => None,
+        })
+        .expect("avoid chip start under tight detour");
+    tick(
+        &mut s,
+        11_800,
+        None,
+        vec![search_finished_ev(11_800, &chip_req, &rk2)],
+    );
+    // +50_000 ms delta is within Standard cap (~71.1 s) but exceeds Tight cap (~35.5 s).
+    let base_rem = s.remaining_eta_ms(11_800).unwrap() as u64;
+    let chip_base = make_facts(&rk2.graph_version, base_rem, 1);
+    let chip_alt = make_facts(&rk2.graph_version, base_rem + 50_000, 0);
+    assert_eq!(
+        s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: chip_req,
+            now_mono_ms: 11_900,
+            alt_facts: chip_alt,
+            base_facts: chip_base,
+        }),
+        AvoidOfferEvalResult::Declined {
+            reason: AvoidDeclineReason::OverDetourCap,
+        }
+    );
+
+    // Undo within 5 s restores Detour::Standard and clears active_detour expiry ->
+    // same +50 s delta is now accepted!
+    let o_undo = tick(
+        &mut s,
+        12_000,
+        None,
+        vec![json!({
+            "at_mono_ms": 12_000,
+            "kind": "user_tap",
+            "target_id": override_id,
+            "action": "undo"
+        })],
+    );
+    assert!(o_undo
+        .planner_cmds
+        .iter()
+        .any(|c| matches!(c, PlannerCmd::Commit { req_id, .. } if *req_id == undo_req_id)));
+    let rk3 = s
+        .route_commit(&RouteCommitRequest {
+            req_id: undo_req_id,
+            expected_route_key: Some(rk2),
+            bundle: orig.clone(),
+        })
+        .unwrap()
+        .route_key;
+    assert_eq!(s.active_detour(), Detour::Standard);
+    assert_eq!(s.active_detour_expires_at_mono_ms(), None);
+
+    // Position on orig at 150_000 cm (1.0 km before 2.5 km right turn, ~166.7 s remaining).
+    // Standard cap = 0.35 * 166.7 s ≈ 58.3 s (Tight would be 29.1 s) -> +50 s offer succeeds.
+    let o_chip2 = tick(&mut s, 12_500, Some(fix_x(&orig, 12_500, 150_000)), vec![]);
+    let chip_req2 = o_chip2
+        .planner_cmds
+        .iter()
+        .find_map(|c| match c {
+            PlannerCmd::Start {
+                req_id,
+                priority: SearchPriority::AvoidChip,
+                ..
+            } => Some(req_id.clone()),
+            _ => None,
+        })
+        .expect("avoid chip start after undo back to standard");
+    tick(
+        &mut s,
+        12_800,
+        None,
+        vec![search_finished_ev(12_800, &chip_req2, &rk3)],
+    );
+    let base_rem2 = s.remaining_eta_ms(12_800).unwrap() as u64;
+    let chip_base2 = make_facts(&rk3.graph_version, base_rem2, 1);
+    let chip_alt2 = make_facts(&rk3.graph_version, base_rem2 + 50_000, 0);
+    assert!(matches!(
+        s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: chip_req2,
+            now_mono_ms: 12_900,
+            alt_facts: chip_alt2,
+            base_facts: chip_base2,
+        }),
+        AvoidOfferEvalResult::Offered { .. }
+    ));
+}
+
+#[test]
+fn tight_detour_expires_before_at_after_deadline_and_resets_on_trip_finish() {
+    // 1. Before deadline (39_999 < 40_000): Tight still active -> +50 s avoid offer declined.
+    {
+        let (mut s, orig, rk2, _, _) = commit_tight_override_session(100_000);
+        let o_chip = tick(&mut s, 39_500, Some(fix_x(&orig, 39_500, 95_000)), vec![]);
+        let chip_req = o_chip
+            .planner_cmds
+            .iter()
+            .find_map(|c| match c {
+                PlannerCmd::Start {
+                    req_id,
+                    priority: SearchPriority::AvoidChip,
+                    ..
+                } => Some(req_id.clone()),
+                _ => None,
+            })
+            .expect("avoid chip start before deadline");
+        tick(
+            &mut s,
+            39_800,
+            None,
+            vec![search_finished_ev(39_800, &chip_req, &rk2)],
+        );
+        let o_before = tick(&mut s, 39_999, None, vec![]);
+        assert_eq!(s.active_detour(), Detour::Tight);
+        assert_eq!(o_before.next_wake_mono_ms, Some(40_001));
+        let base_rem = s.remaining_eta_ms(39_999).unwrap() as u64;
+        assert_eq!(
+            s.avoid_offer_eval(&AvoidOfferEvalRequest {
+                req_id: chip_req,
+                now_mono_ms: 39_999,
+                alt_facts: make_facts(&rk2.graph_version, base_rem + 50_000, 0),
+                base_facts: make_facts(&rk2.graph_version, base_rem, 1),
+            }),
+            AvoidOfferEvalResult::Declined {
+                reason: AvoidDeclineReason::OverDetourCap,
+            }
+        );
+    }
+
+    // 2. Exact boundary (40_000 == expires_at_mono_ms): inclusive, still Tight -> declined.
+    //    Then 1 ms after (40_001) on tick: reverts to Standard and clears expiry.
+    {
+        let (mut s, orig, rk2, _, _) = commit_tight_override_session(100_000);
+        let o_chip = tick(&mut s, 39_600, Some(fix_x(&orig, 39_600, 95_000)), vec![]);
+        let chip_req = o_chip
+            .planner_cmds
+            .iter()
+            .find_map(|c| match c {
+                PlannerCmd::Start {
+                    req_id,
+                    priority: SearchPriority::AvoidChip,
+                    ..
+                } => Some(req_id.clone()),
+                _ => None,
+            })
+            .expect("avoid chip start at boundary");
+        tick(
+            &mut s,
+            39_900,
+            None,
+            vec![search_finished_ev(39_900, &chip_req, &rk2)],
+        );
+        let o_at = tick(&mut s, 40_000, None, vec![]);
+        assert_eq!(s.active_detour(), Detour::Tight);
+        assert_eq!(o_at.next_wake_mono_ms, Some(40_001));
+        let base_rem = s.remaining_eta_ms(40_000).unwrap() as u64;
+        assert_eq!(
+            s.avoid_offer_eval(&AvoidOfferEvalRequest {
+                req_id: chip_req,
+                now_mono_ms: 40_000,
+                alt_facts: make_facts(&rk2.graph_version, base_rem + 50_000, 0),
+                base_facts: make_facts(&rk2.graph_version, base_rem, 1),
+            }),
+            AvoidOfferEvalResult::Declined {
+                reason: AvoidDeclineReason::OverDetourCap,
+            }
+        );
+
+        // 1 ms past expires_at_mono_ms -> tick resets active_detour to Standard.
+        let o_after = tick(&mut s, 40_001, None, vec![]);
+        assert_eq!(s.active_detour(), Detour::Standard);
+        assert_eq!(s.active_detour_expires_at_mono_ms(), None);
+        assert!(o_after
+            .log
+            .iter()
+            .any(|l| l.what == "active_detour_reset" && l.detail.as_deref() == Some("expired")));
+        // Advance within 120 s of maneuver 3 (3.5 km -> alt along 300_002; at x = 145_000,
+        // alt along = 95_000, earliest ≈ 116 s <= 120 s, remaining ≈ 170 s -> Standard cap
+        // ≈ 59.5 s, Tight cap ≈ 29.7 s). +50 s delta now succeeds under Standard.
+        let o_chip_after = tick(&mut s, 40_100, Some(fix_x(&orig, 40_100, 145_000)), vec![]);
+        let chip_req_after = o_chip_after
+            .planner_cmds
+            .iter()
+            .find_map(|c| match c {
+                PlannerCmd::Start {
+                    req_id,
+                    priority: SearchPriority::AvoidChip,
+                    ..
+                } => Some(req_id.clone()),
+                _ => None,
+            })
+            .expect("avoid chip start for maneuver 3 after expiry");
+        tick(
+            &mut s,
+            40_300,
+            None,
+            vec![search_finished_ev(40_300, &chip_req_after, &rk2)],
+        );
+        let base_rem_after = s.remaining_eta_ms(40_300).unwrap() as u64;
+        assert!(matches!(
+            s.avoid_offer_eval(&AvoidOfferEvalRequest {
+                req_id: chip_req_after,
+                now_mono_ms: 40_400,
+                alt_facts: make_facts(&rk2.graph_version, base_rem_after + 50_000, 0),
+                base_facts: make_facts(&rk2.graph_version, base_rem_after, 1),
+            }),
+            AvoidOfferEvalResult::Offered { .. }
+        ));
+    }
+
+    // 3. After deadline (40_001) directly in avoid_offer_eval (even before next tick):
+    //    reverts to Standard -> same +50 s delta is now accepted!
+    {
+        let (mut s, orig, rk2, _, _) = commit_tight_override_session(100_000);
+        let o_chip = tick(&mut s, 39_600, Some(fix_x(&orig, 39_600, 95_000)), vec![]);
+        let chip_req = o_chip
+            .planner_cmds
+            .iter()
+            .find_map(|c| match c {
+                PlannerCmd::Start {
+                    req_id,
+                    priority: SearchPriority::AvoidChip,
+                    ..
+                } => Some(req_id.clone()),
+                _ => None,
+            })
+            .expect("avoid chip start for after-deadline eval");
+        tick(
+            &mut s,
+            39_900,
+            None,
+            vec![search_finished_ev(39_900, &chip_req, &rk2)],
+        );
+        assert_eq!(s.active_detour(), Detour::Tight);
+        let base_rem = s.remaining_eta_ms(40_001).unwrap() as u64;
+        assert!(matches!(
+            s.avoid_offer_eval(&AvoidOfferEvalRequest {
+                req_id: chip_req,
+                now_mono_ms: 40_001,
+                alt_facts: make_facts(&rk2.graph_version, base_rem + 50_000, 0),
+                base_facts: make_facts(&rk2.graph_version, base_rem, 1),
+            }),
+            AvoidOfferEvalResult::Offered { .. }
+        ));
+        assert_eq!(s.active_detour(), Detour::Standard);
+        assert_eq!(s.active_detour_expires_at_mono_ms(), None);
+    }
+
+    // 4. Trip finishes (arrival, 2 consecutive fixes at destination) before expires_at_mono_ms
+    //    -> active_detour resets to Standard and no wake is scheduled for 40_001.
+    {
+        let (mut s, orig, _, _, _) = commit_tight_override_session(100_000);
+        assert_eq!(s.active_detour(), Detour::Tight);
+        tick(&mut s, 19_000, Some(fix_x(&orig, 19_000, 400_002)), vec![]);
+        let o_fin = tick(&mut s, 20_000, Some(fix_x(&orig, 20_000, 400_002)), vec![]);
+        assert_eq!(s.horizon_status(20_000), Some(HorizonStatus::Finished));
+        assert_eq!(s.active_detour(), Detour::Standard);
+        assert_eq!(s.active_detour_expires_at_mono_ms(), None);
+        assert!(o_fin
+            .log
+            .iter()
+            .any(|l| l.what == "active_detour_reset"
+                && l.detail.as_deref() == Some("route_finished")));
+        assert_ne!(o_fin.next_wake_mono_ms, Some(40_001));
+    }
 }

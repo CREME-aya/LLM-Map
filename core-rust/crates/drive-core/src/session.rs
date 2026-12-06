@@ -287,6 +287,8 @@ pub struct OverrideTarget {
     pub new_l3_weights: Weights,
     pub prev_detour: Detour,
     pub new_detour: Detour,
+    pub prev_detour_expires_at_mono_ms: Option<u64>,
+    pub new_detour_expires_at_mono_ms: Option<u64>,
     pub max_detour_ratio_permille: Option<u64>,
     pub has_jp_next: bool,
     pub jp_edge_pair: Option<(u64, u64)>,
@@ -386,6 +388,9 @@ pub struct Session {
     /// Active L3 weights and detour applied to the session (updated on override commit / undo).
     active_l3_weights: Weights,
     active_detour: Detour,
+    /// Monotonic deadline (`expires_at_mono_ms`, inclusive) after which `active_detour == Detour::Tight`
+    /// automatically reverts to `Detour::Standard`. `None` when `active_detour == Detour::Standard`.
+    active_detour_expires_at_mono_ms: Option<u64>,
     next_override_seq: u64,
     override_min_improvement_ms: u64,
     override_expiry_ms: u64,
@@ -463,6 +468,7 @@ impl Session {
             override_state: OverrideState::Idle,
             active_l3_weights: Weights::default(),
             active_detour: Detour::Standard,
+            active_detour_expires_at_mono_ms: None,
             next_override_seq: 1,
             override_min_improvement_ms: config.override_min_improvement_ms,
             override_expiry_ms: config.override_expiry_ms,
@@ -639,6 +645,8 @@ impl Session {
         self.last_fix_acc_and_bearing_ok = false;
         self.reset_avoid();
         self.reset_override();
+        self.active_detour = Detour::Standard;
+        self.active_detour_expires_at_mono_ms = None;
         self.undo = UndoState::None;
         self.issued_commits.clear();
         self.pending_override_commits.clear();
@@ -691,6 +699,61 @@ impl Session {
     /// Active L3 detour setting applied to the session (03 §4.2).
     pub fn active_detour(&self) -> Detour {
         self.active_detour
+    }
+
+    /// Inclusive monotonic deadline until which `active_detour == Detour::Tight` applies.
+    pub fn active_detour_expires_at_mono_ms(&self) -> Option<u64> {
+        self.active_detour_expires_at_mono_ms
+    }
+
+    fn active_detour_wake_mono_ms(&self) -> Option<u64> {
+        if self.active_detour == Detour::Tight {
+            self.active_detour_expires_at_mono_ms
+                .map(|exp| exp.saturating_add(1))
+        } else {
+            None
+        }
+    }
+
+    /// Reverts `active_detour` to `Detour::Standard` once the override's `expires_at_mono_ms`
+    /// (inclusive) has passed or the trip has finished.
+    fn expire_active_detour(&mut self, now: u64, log: &mut Vec<LogEvent>) {
+        if self.active_detour != Detour::Tight {
+            self.active_detour_expires_at_mono_ms = None;
+            return;
+        }
+        let expired = self
+            .active_detour_expires_at_mono_ms
+            .is_some_and(|exp| now > exp);
+        if expired || self.finished {
+            let reason = if self.finished {
+                "route_finished"
+            } else {
+                "expired"
+            };
+            self.active_detour = Detour::Standard;
+            self.active_detour_expires_at_mono_ms = None;
+            log.push(log_at(now, "active_detour_reset", Some(reason.to_owned())));
+        }
+    }
+
+    fn reject_pending_override_commit(
+        &mut self,
+        now: u64,
+        req_id: &str,
+        offer_id: &str,
+        log_what: &str,
+        msg: &str,
+    ) -> CoreError {
+        self.issued_commits.retain(|(r, _)| r != req_id);
+        self.pending_override_commits.remove(req_id);
+        if matches!(&self.undo, UndoState::Consented(c) if c.req_id == req_id) {
+            self.undo = UndoState::None;
+        }
+        self.speak_override_no_route(now);
+        self.pending_log
+            .push(log_req(now, log_what, req_id, offer_id));
+        CoreError::new(ErrorCode::Stale, msg)
     }
 
     /// The "戻して" state of the last consent (03 §3.1).
@@ -927,46 +990,45 @@ impl Session {
         let mut loaded = LoadedRoute::load(&req.bundle)
             .map_err(|e| CoreError::new(ErrorCode::Schema, format!("route_bundle: {e}")))?;
         let now = self.last_now_mono_ms.unwrap_or(0);
-        // 03 §4.2 item 3: for a consented L3 override, determine the divergence point here
-        // (CandidateFacts carries no edge sequence). If the vehicle has already reached or
-        // passed the divergence point on the current route, keep the current route unchanged
-        // and notify with "この時間内では回避できる経路がありません".
-        let committed_override_meta = match (
-            self.pending_override_commits.get(&req.req_id),
-            self.route.as_ref(),
-        ) {
-            (Some(pending), Some(old)) => {
-                let div_orig = avoid::divergence_on_original_cm(
-                    &old.edge_spans(),
-                    &loaded.edge_spans(),
-                    pending.start_progress_cm,
-                );
-                let past_divergence =
-                    div_orig.is_some_and(|d| self.aligner.progress_cm().is_some_and(|p| p >= d));
-                if past_divergence {
-                    let offer_id = pending.offer_id.clone();
-                    self.issued_commits.retain(|(r, _)| r != &req.req_id);
-                    self.pending_override_commits.remove(&req.req_id);
-                    if matches!(&self.undo, UndoState::Consented(c) if c.req_id == req.req_id) {
-                        self.undo = UndoState::None;
-                    }
-                    self.speak_override_no_route(now);
-                    self.pending_log.push(log_req(
+        // 03 §4.2 item 3: for a consented L3 override, re-verify tracking status (deviation
+        // or stale/uncertain alignment cannot safely apply an old-origin alternative) and
+        // determine the divergence point here (CandidateFacts carries no edge sequence).
+        // If not tracking or the vehicle has already reached/passed the divergence point on
+        // the current route, keep the current route unchanged and notify with
+        // "この時間内では回避できる経路がありません".
+        let committed_override_meta =
+            if let Some(pending) = self.pending_override_commits.get(&req.req_id).cloned() {
+                if self.horizon_status(now) != Some(HorizonStatus::Tracking) {
+                    return Err(self.reject_pending_override_commit(
                         now,
-                        "override_commit_past_divergence",
                         &req.req_id,
-                        &offer_id,
-                    ));
-                    return Err(CoreError::new(
-                        ErrorCode::Stale,
-                        "override divergence point already passed",
+                        &pending.offer_id,
+                        "override_commit_not_tracking",
+                        "override commit requires tracking status",
                     ));
                 }
-                Some(pending.meta.clone())
-            }
-            (Some(pending), None) => Some(pending.meta.clone()),
-            (None, _) => None,
-        };
+                if let Some(old) = self.route.as_ref() {
+                    let div_orig = avoid::divergence_on_original_cm(
+                        &old.edge_spans(),
+                        &loaded.edge_spans(),
+                        pending.start_progress_cm,
+                    );
+                    let past_divergence = div_orig
+                        .is_some_and(|d| self.aligner.progress_cm().is_some_and(|p| p >= d));
+                    if past_divergence {
+                        return Err(self.reject_pending_override_commit(
+                            now,
+                            &req.req_id,
+                            &pending.offer_id,
+                            "override_commit_past_divergence",
+                            "override divergence point already passed",
+                        ));
+                    }
+                }
+                Some(pending.meta)
+            } else {
+                None
+            };
         loaded.assign_route_key(RouteKey {
             route_revision: contracts::U64Str(revision),
             ..bundle_key.clone()
@@ -987,6 +1049,11 @@ impl Session {
         if matches!(source, CommitSource::PlanCandidate { .. }) {
             self.planner.close_plan_commit_committed();
         }
+        let was_finished = self.finished;
+        let trip_rev_changed = self
+            .current_route_key
+            .as_ref()
+            .is_some_and(|cur| cur.trip_revision != loaded.route_key.trip_revision);
         self.current_route_key = Some(loaded.route_key.clone());
         self.history.on_route_changed(
             now,
@@ -1004,9 +1071,14 @@ impl Session {
         self.last_fix_acc_and_bearing_ok = false;
         self.reset_avoid();
         self.reset_override();
+        if was_finished || trip_rev_changed {
+            self.active_detour = Detour::Standard;
+            self.active_detour_expires_at_mono_ms = None;
+        }
         if let Some(meta) = committed_override_meta {
             self.active_l3_weights = meta.new_l3_weights;
             self.active_detour = meta.new_detour;
+            self.active_detour_expires_at_mono_ms = meta.new_detour_expires_at_mono_ms;
         }
         // #22: the undo brings the original route back (the same body, by ordinal): its
         // junctions already tried stay tried, so the one just undone is not offered again.
@@ -1026,9 +1098,13 @@ impl Session {
                 if let Some(meta) = r.override_meta {
                     self.active_l3_weights = meta.prev_l3_weights;
                     self.active_detour = meta.prev_detour;
+                    self.active_detour_expires_at_mono_ms = meta.prev_detour_expires_at_mono_ms;
                 }
             }
         }
+        let mut detour_log = Vec::new();
+        self.expire_active_detour(now, &mut detour_log);
+        self.pending_log.extend(detour_log);
         self.undo = undo;
         self.issued_commits.clear();
         self.pending_override_commits.clear();
@@ -1264,6 +1340,7 @@ impl Session {
         if let Some(fix) = tick_fix {
             self.on_fix_align(now, fix, &mut extra_log);
         }
+        self.expire_active_detour(now, &mut extra_log);
         self.refresh_eta(now);
         let gate = self.commit_gate(now);
 
@@ -1727,6 +1804,8 @@ impl Session {
             new_l3_weights: target.new_l3_weights.clone(),
             prev_detour: target.prev_detour,
             new_detour: target.new_detour,
+            prev_detour_expires_at_mono_ms: target.prev_detour_expires_at_mono_ms,
+            new_detour_expires_at_mono_ms: target.new_detour_expires_at_mono_ms,
         };
         self.pending_override_commits.insert(
             req_id.clone(),
@@ -1765,6 +1844,31 @@ impl Session {
             }
             self.planner.cancel_override_in_slot(now, fx);
             self.planner.drop_pending_priority(SearchPriority::Override);
+            // Withdraw any already-consented override commit whose route has not loaded yet
+            // so an old-origin alternative cannot replace the route after confirmed deviation.
+            if !self.pending_override_commits.is_empty() {
+                let pending = std::mem::take(&mut self.pending_override_commits);
+                for (req_id, p) in pending {
+                    self.issued_commits.retain(|(r, _)| r != &req_id);
+                    if matches!(&self.undo, UndoState::Consented(c) if c.req_id == req_id) {
+                        self.undo = UndoState::None;
+                    }
+                    fx.planner_cmds.push(PlannerCmd::CancelCommit {
+                        req_id: req_id.clone(),
+                    });
+                    let reason = if status == Some(HorizonStatus::Finished) {
+                        "finished"
+                    } else {
+                        "off_route"
+                    };
+                    log.push(log_req(
+                        now,
+                        "override_commit_cancelled",
+                        &req_id,
+                        &format!("{} {reason}", p.offer_id),
+                    ));
+                }
+            }
         }
         if let Some(target) = self.override_state.target() {
             let expired = target.is_expired(now);
@@ -2070,6 +2174,9 @@ impl Session {
         let now = self
             .last_now_mono_ms
             .map_or(req.now_mono_ms, |p| p.max(req.now_mono_ms));
+        let mut detour_log = Vec::new();
+        self.expire_active_detour(now, &mut detour_log);
+        self.pending_log.extend(detour_log);
         let declined = |reason| AvoidOfferEvalResult::Declined { reason };
         if matches!(&self.override_state, OverrideState::Ready { req_id, .. } if *req_id == req.req_id)
         {
@@ -2098,6 +2205,7 @@ impl Session {
             &req.alt_facts,
             &req.base_facts,
             &self.detour,
+            self.active_detour == Detour::Tight,
         ) {
             Ok(offer) => {
                 self.avoid = AvoidState::Offered {
@@ -2424,6 +2532,7 @@ impl Session {
             self.override_state
                 .target()
                 .map(OverrideTarget::expiry_wake_mono_ms),
+            self.active_detour_wake_mono_ms(),
             stale_at,
             self.frames.last_ref_expires_at(),
             self.frames.window_expires_at(),
@@ -2474,6 +2583,9 @@ impl Session {
         };
         let at = req.utterance_mono_ms;
         let now = self.last_now_mono_ms.map_or(at, |p| p.max(at));
+        let mut detour_log = Vec::new();
+        self.expire_active_detour(now, &mut detour_log);
+        self.pending_log.extend(detour_log);
         match cmd {
             Command::Cxl => self.handle_cxl_override(now, at, req.pending_offer_id.as_deref()),
             // L3 BMK ("あとで詳しく", 03 §4.1, 05 §6.2): target is the currently Speaking POI,
@@ -2753,12 +2865,22 @@ impl Session {
             .current_l3_weights
             .unwrap_or_else(|| self.active_l3_weights.clone());
         let cur_detour = contract.current_detour.unwrap_or(self.active_detour);
+        let prev_detour_expires_at_mono_ms = if cur_detour == Detour::Tight {
+            self.active_detour_expires_at_mono_ms
+        } else {
+            None
+        };
         let new_l3 = Weights {
             crossing_right: args.rc.or(cur_l3.crossing_right),
             narrow_road: args.nr.or(cur_l3.narrow_road),
             merge: args.mg.or(cur_l3.merge),
         };
         let new_detour = args.dt.unwrap_or(cur_detour);
+        let new_detour_expires_at_mono_ms = match (args.dt, new_detour) {
+            (Some(Detour::Tight), _) => Some(expires_at_mono_ms),
+            (_, Detour::Tight) => prev_detour_expires_at_mono_ms.or(Some(expires_at_mono_ms)),
+            (_, Detour::Standard) => None,
+        };
         let cur_w = (
             rank::combined_weight_permille(l2_rc, cur_l3.crossing_right, &scale),
             rank::combined_weight_permille(l2_nr, cur_l3.narrow_road, &scale),
@@ -2836,6 +2958,8 @@ impl Session {
                     new_l3_weights: new_l3,
                     prev_detour: cur_detour,
                     new_detour,
+                    prev_detour_expires_at_mono_ms,
+                    new_detour_expires_at_mono_ms,
                     max_detour_ratio_permille: contract.max_detour_ratio_permille,
                     has_jp_next,
                     jp_edge_pair,
