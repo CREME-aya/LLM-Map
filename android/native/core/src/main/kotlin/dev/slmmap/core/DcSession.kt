@@ -75,16 +75,17 @@ import java.io.Closeable
 //     Interrupted POI within 60 s (provisional), returning {result: "bookmarked", poi_id} and
 //     emitting save_for_later{poi_id, bmk} on the next tick (else NO_PENDING_TARGET).
 //
-// TODO(android): NOT COMPILED (no Gradle/Android SDK yet).
-// TODO(android): JSON parsing of the envelope (kotlinx.serialization?) is not decided;
-//                methods return the raw envelope bytes for now.
-class DcSession private constructor(private var handle: Long) : Closeable {
+// Thin owner of a single session handle over [CoreApi] (defaulting to [JniCoreApi]).
+class DcSession private constructor(
+    private var handle: Long,
+    private val coreApi: CoreApi,
+) : Closeable {
 
-    fun tick(tickJson: ByteArray): ByteArray = call { DcNative.tick(it, tickJson) }
+    fun tick(tickJson: ByteArray): ByteArray = call { coreApi.tick(it, tickJson) }
 
-    fun validateOverride(reqJson: ByteArray): ByteArray = call { DcNative.validateOverride(it, reqJson) }
+    fun validateOverride(reqJson: ByteArray): ByteArray = call { coreApi.validateOverride(it, reqJson) }
 
-    fun routeCommit(bundleJson: ByteArray): ByteArray = call { DcNative.routeCommit(it, bundleJson) }
+    fun routeCommit(bundleJson: ByteArray): ByteArray = call { coreApi.routeCommit(it, bundleJson) }
 
     /**
      * dc_avoid_offer_eval: {req_id, now_mono_ms, alt_facts: CandidateFacts,
@@ -97,7 +98,7 @@ class DcSession private constructor(private var handle: Long) : Closeable {
      * consent is user_tap{target_id: offer_id, action: avoid} or the dictionary "はい"
      * (asr_result{text_class: dict, dict_norm: "はい"}), then Rust emits commit.
      */
-    fun avoidOfferEval(reqJson: ByteArray): ByteArray = call { DcNative.avoidOfferEval(it, reqJson) }
+    fun avoidOfferEval(reqJson: ByteArray): ByteArray = call { coreApi.avoidOfferEval(it, reqJson) }
 
     /**
      * dc_plan_candidates: {now_mono_ms, eta_estimate_s?, snapshot: TripPlanSnapshot} ->
@@ -105,19 +106,18 @@ class DcSession private constructor(private var handle: Long) : Closeable {
      * Execute planner_cmds and honour next_wake_mono_ms exactly as for tick(); the remaining
      * candidate searches and the final rank come from later tick() outputs.
      */
-    fun planCandidates(reqJson: ByteArray): ByteArray = call { DcNative.planCandidates(it, reqJson) }
+    fun planCandidates(reqJson: ByteArray): ByteArray = call { coreApi.planCandidates(it, reqJson) }
 
     /** Explicit close from the actor. Idempotent on the Kotlin side. */
     override fun close() {
         val h = handle
         handle = 0
-        if (h != 0L) DcNative.sessionFree(h)
+        if (h != 0L) coreApi.sessionFree(h)
     }
 
-    private inline fun call(f: (Long) -> ByteArray?): ByteArray {
+    private inline fun call(f: (Long) -> ByteArray): ByteArray {
         check(handle != 0L) { "DcSession is closed" }
-        // null only when the JVM failed to allocate the result array (exception pending).
-        return f(handle) ?: throw OutOfMemoryError("dc_core: result ByteArray allocation failed")
+        return f(handle)
     }
 
     companion object {
@@ -126,25 +126,35 @@ class DcSession private constructor(private var handle: Long) : Closeable {
          * (schema/route-comparison.schema.json; 02 §2.1 #6, 03 §3.2). Integer-only 3-axis scoring
          * with shared DetourPolicy (baseline always kept) and raw unweighted 3-axis display values.
          */
-        fun rank(reqJson: ByteArray): ByteArray =
-            DcNative.rank(reqJson) ?: throw OutOfMemoryError("dc_core: rank result ByteArray allocation failed")
+        fun rank(reqJson: ByteArray): ByteArray = rank(reqJson, JniCoreApi)
+
+        fun rank(reqJson: ByteArray, coreApi: CoreApi): ByteArray = coreApi.rank(reqJson)
 
         /**
          * Stateless dc_trip_score: 05 §6.1 trip-mode card (C01) trigger scoring
          * (schema/trip-score.schema.json; 02 §2.1 #8). Integer-only; threshold default 3
          * (provisional); suppressed (show_card=false) on driving reroutes.
          */
-        fun tripScore(reqJson: ByteArray): ByteArray =
-            DcNative.tripScore(reqJson) ?: throw OutOfMemoryError("dc_core: tripScore result ByteArray allocation failed")
+        fun tripScore(reqJson: ByteArray): ByteArray = tripScore(reqJson, JniCoreApi)
+
+        fun tripScore(reqJson: ByteArray, coreApi: CoreApi): ByteArray = coreApi.tripScore(reqJson)
 
         /** Returns the session, or the error envelope bytes from dc_session_new. */
-        fun open(configJson: ByteArray): Result<DcSession> {
-            check(DcNative.abiVersion() == DcNative.EXPECTED_ABI_VERSION) { "dc_core ABI mismatch" }
-            val out = LongArray(1)
-            val env = DcNative.sessionNew(configJson, out)
-                ?: return Result.failure(OutOfMemoryError("dc_core: sessionNew result allocation failed"))
-            return if (out[0] != 0L) Result.success(DcSession(out[0]))
-            else Result.failure(IllegalArgumentException(String(env, Charsets.UTF_8)))
+        fun open(configJson: ByteArray): Result<DcSession> = open(configJson, JniCoreApi)
+
+        /** Opens a session using the given [CoreApi] (for JVM tests or custom backends). */
+        fun open(configJson: ByteArray, coreApi: CoreApi): Result<DcSession> {
+            check(coreApi.abiVersion() == CoreApi.EXPECTED_ABI_VERSION) { "dc_core ABI mismatch" }
+            val result = try {
+                coreApi.sessionNew(configJson)
+            } catch (oom: OutOfMemoryError) {
+                return Result.failure(oom)
+            }
+            return if (result.handle != 0L) {
+                Result.success(DcSession(result.handle, coreApi))
+            } else {
+                Result.failure(IllegalArgumentException(String(result.envelope, Charsets.UTF_8)))
+            }
         }
     }
 }
