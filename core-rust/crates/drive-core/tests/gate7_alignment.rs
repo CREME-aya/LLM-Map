@@ -4,7 +4,8 @@
 //! values (fix counts, segments examined, dc_tick p95 / max per mode).
 use contracts::horizon::{HorizonStatus, ManeuverHorizon};
 use contracts::route::{RouteBundle, RouteCommitRequest};
-use contracts::tick::{PlannerCmd, SearchPriority, TickInput, TickOutput};
+use contracts::tick::{PlannerCmd, SearchPriority, TickInput, TickOutput, VoiceCmd, VoicePriority};
+use drive_core::voice::parse_p1_maneuver_token;
 use drive_core::{Session, SessionConfig};
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -75,6 +76,8 @@ fn replay(name: &str) -> Run {
     })
     .unwrap_or_else(|e| panic!("{name}: {e:?}"));
     let mut steps = Vec::new();
+    let mut last_horizon: Option<ManeuverHorizon> = None;
+    let mut seen_p1_stages = std::collections::BTreeSet::new();
     for (i, t) in fx["ticks"].as_array().unwrap().iter().enumerate() {
         let input: TickInput = serde_json::from_value(t["input"].clone()).unwrap();
         let grid_before = s.align_stats().grid_fixes;
@@ -131,6 +134,38 @@ fn replay(name: &str) -> Run {
         if let Some(h) = &st.out.horizon {
             assert!(h.upcoming.len() <= 3, "{at}");
             assert_eq!(h.frame_seq, s.frame_seq(), "{at}");
+            last_horizon = Some(h.clone());
+        }
+        // Gate 7 single-source invariant: every P1 maneuver utterance ID matches the screen's
+        // current `horizon.upcoming[0].maneuver.id` 100%, with 0 old-revision utterances and
+        // 0 duplicates across the entire GPX replay.
+        for cmd in &st.out.voice_cmds {
+            if let VoiceCmd::Speak {
+                token,
+                priority: VoicePriority::P1,
+                ..
+            } = cmd
+            {
+                if let Some(parsed) = parse_p1_maneuver_token(token) {
+                    let h = last_horizon.as_ref().expect("P1 maneuver requires horizon");
+                    let head_id = &h.upcoming[0].maneuver.id;
+                    assert_eq!(
+                        parsed.route_revision, head_id.route_key.route_revision.0,
+                        "{at}"
+                    );
+                    assert_eq!(parsed.leg_index, head_id.leg_index, "{at}");
+                    assert_eq!(parsed.ordinal, head_id.ordinal, "{at}");
+                    assert!(
+                        seen_p1_stages.insert((
+                            parsed.route_revision,
+                            parsed.leg_index,
+                            parsed.ordinal,
+                            parsed.stage.to_owned()
+                        )),
+                        "{at}: duplicate P1 maneuver stage {token}"
+                    );
+                }
+            }
         }
         steps.push(st);
     }
@@ -210,6 +245,22 @@ fn chunk_boundary_progress_is_continuous() {
         r.s.align_stats().grid_fixes <= 1,
         "only the first fix uses the grid"
     );
+    // Gate 7: all 3 turns (prepare + now) + arrive across both legs spoke via P1 with 100% ID match.
+    let p1_count = r
+        .steps
+        .iter()
+        .flat_map(|st| &st.out.voice_cmds)
+        .filter(|c| {
+            matches!(
+                c,
+                VoiceCmd::Speak {
+                    priority: VoicePriority::P1,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(p1_count, 7, "3 turns * 2 + 1 arrive across legs 0 and 1");
 }
 
 /// Added case: a frontage road 20 m away in the same direction is NOT detected (20 m is

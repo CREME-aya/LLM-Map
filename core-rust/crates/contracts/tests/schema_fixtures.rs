@@ -455,7 +455,7 @@ mod tick {
     use super::*;
     use contracts::tick::{
         DismissReason, DistanceClass, Event, LogEvent, PlannerCmd, RankReason, SaveForLaterReason,
-        SearchPriority, TickInput, TickOutput, UiCmd, VoiceCmd, VoicePriority,
+        SearchPriority, TickInput, TickOutput, UiCmd, VoiceCmd, VoiceParamValue, VoicePriority,
     };
 
     fn rk() -> contracts::RouteKey {
@@ -932,10 +932,14 @@ mod tick {
         .map(|priority| VoiceCmd::Speak {
             token: "t1".into(),
             priority,
-            template_id: "turn".into(),
-            params: [("distance_m".to_string(), 200), ("delta_eta_ms".into(), -1)]
-                .into_iter()
-                .collect(),
+            template_id: "maneuver_prepare".into(),
+            params: [
+                ("arrow".to_string(), VoiceParamValue::enum_str("right")),
+                ("distance_m".to_string(), VoiceParamValue::int(300)),
+                ("delta_eta_s".to_string(), VoiceParamValue::int(-15)),
+            ]
+            .into_iter()
+            .collect(),
         })
         .collect();
         v.push(VoiceCmd::SpeakContent {
@@ -1065,10 +1069,103 @@ mod tick {
             serde_json::json!({"voice": "speak", "token": "t1", "priority": "p3"}),
             serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "x"}),
             serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "params": {}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"arrow": "右折です"}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"arrow": "Right"}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"arrow": ""}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"distance_m": 300.5}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"arrow": true}}),
+            serde_json::json!({"voice": "speak", "token": "t1", "priority": "p1", "template_id": "maneuver_prepare", "params": {"arrow": null}}),
         ] {
             assert!(!voice.is_valid(&bad), "schema should reject {bad}");
             assert!(
                 serde_json::from_value::<VoiceCmd>(bad.clone()).is_err(),
+                "serde should reject {bad}"
+            );
+        }
+    }
+
+    /// 05 §5.1: `speak.params` values (`VoiceParamValue`) accept signed integers and
+    /// schema-defined snake_case enum strings (all 24 `Arrow` names, `route_changed.reason`,
+    /// `avoid_chip.target_kind`) and reject raw text, floats, bools, nulls, and containers
+    /// on both JSON Schema and Rust serde.
+    #[test]
+    fn voice_param_value_matches_05_5_1() {
+        use contracts::horizon::Arrow;
+        let param_schema = tick_def("VoiceParamValue");
+
+        let all_arrows = [
+            Arrow::Left,
+            Arrow::Right,
+            Arrow::SlightLeft,
+            Arrow::SlightRight,
+            Arrow::SharpLeft,
+            Arrow::SharpRight,
+            Arrow::UTurnLeft,
+            Arrow::UTurnRight,
+            Arrow::KeepLeft,
+            Arrow::KeepRight,
+            Arrow::ForkLeft,
+            Arrow::ForkRight,
+            Arrow::MergeLeft,
+            Arrow::MergeRight,
+            Arrow::Merge,
+            Arrow::ExitLeft,
+            Arrow::ExitRight,
+            Arrow::Exit,
+            Arrow::Roundabout { exit_number: None },
+            Arrow::FerryBoard,
+            Arrow::FerryLeave,
+            Arrow::StraightDecision,
+            Arrow::Arrive,
+            Arrow::Generic,
+        ];
+        for a in all_arrows {
+            let v = serde_json::json!(a.as_str());
+            assert_eq!(errors(&param_schema, &v), Vec::<String>::new(), "{v}");
+            let parsed: VoiceParamValue = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(parsed.as_str(), Some(a.as_str()));
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), v);
+        }
+        for s in [
+            "reroute",
+            "avoid",
+            "override",
+            "undo",
+            "right",
+            "narrow",
+            "right_and_narrow",
+        ] {
+            let v = serde_json::json!(s);
+            assert_eq!(errors(&param_schema, &v), Vec::<String>::new(), "{v}");
+            let parsed: VoiceParamValue = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(parsed.as_str(), Some(s));
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), v);
+        }
+        for n in [-120_i64, -1, 0, 10, 300, 1_300] {
+            let v = serde_json::json!(n);
+            assert_eq!(errors(&param_schema, &v), Vec::<String>::new(), "{v}");
+            let parsed: VoiceParamValue = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(parsed.as_i64(), Some(n));
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), v);
+        }
+        for bad in [
+            serde_json::json!("右方向です"),
+            serde_json::json!("turn right"),
+            serde_json::json!("Right"),
+            serde_json::json!("right-turn"),
+            serde_json::json!("1right"),
+            serde_json::json!("_right"),
+            serde_json::json!(""),
+            serde_json::json!(12.5),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(null),
+            serde_json::json!(["right"]),
+            serde_json::json!({"arrow": "right"}),
+        ] {
+            assert!(!param_schema.is_valid(&bad), "schema should reject {bad}");
+            assert!(
+                serde_json::from_value::<VoiceParamValue>(bad.clone()).is_err(),
                 "serde should reject {bad}"
             );
         }
@@ -1233,7 +1330,166 @@ fn rust_mirror_agrees_on_maneuver_horizon() {
             }
         }
     }
-    assert!(n >= 6);
+    assert!(n >= 11);
+}
+
+/// 04 §2: `Maneuver.{crossing, approach_signal, right_turn_protection}` constrain `Evidence.value`
+/// to `Crossing` / `Signal` / `Protection` enums (and disallow `value` when `kind == unknown`)
+/// identically in `maneuver-horizon.schema.json` and `contracts::horizon`.
+#[test]
+fn maneuver_evidence_enums_and_constraints_agree_with_serde() {
+    use contracts::horizon::{Crossing, Evidence, Protection, Signal};
+    let doc = load(&schema_dir().join("maneuver-horizon.schema.json"));
+    let schema_enum = |def: &str| -> Vec<String> {
+        let mut v: Vec<String> = doc["$defs"][def]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let ser = |vals: Vec<Value>| -> Vec<String> {
+        let mut v: Vec<String> = vals
+            .iter()
+            .map(|x| x.as_str().unwrap().to_owned())
+            .collect();
+        v.sort();
+        v
+    };
+
+    assert_eq!(
+        schema_enum("Crossing"),
+        ser([
+            Crossing::NotApplicable,
+            Crossing::AcrossOncoming,
+            Crossing::NoCrossing,
+        ]
+        .iter()
+        .map(|x| serde_json::to_value(x).unwrap())
+        .collect())
+    );
+    assert_eq!(
+        schema_enum("Signal"),
+        ser([Signal::Present, Signal::Absent]
+            .iter()
+            .map(|x| serde_json::to_value(x).unwrap())
+            .collect())
+    );
+    assert_eq!(
+        schema_enum("Protection"),
+        ser([Protection::Protected, Protection::Unprotected]
+            .iter()
+            .map(|x| serde_json::to_value(x).unwrap())
+            .collect())
+    );
+
+    fn check_typed_evidence<T>(def: &str, valid_vals: &[&str], invalid_vals: &[Value])
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let schema = compile_doc(
+            def,
+            &serde_json::json!({ "$ref": format!("{BASE}maneuver-horizon.schema.json#/$defs/{def}") }),
+        );
+        for val in valid_vals {
+            for good in [
+                serde_json::json!({"kind": "confirmed", "value": val, "source_ref": "osm:way/1"}),
+                serde_json::json!({"kind": "confirmed", "value": val, "source_ref": "osm:way/1", "observed_at": 1764115200}),
+                serde_json::json!({"kind": "inferred", "value": val, "rule_id": "r-1", "source_refs": ["osm:way/1"]}),
+            ] {
+                assert_eq!(
+                    errors(&schema, &good),
+                    Vec::<String>::new(),
+                    "{def}: {good}"
+                );
+                let parsed: Evidence<T> = serde_json::from_value(good.clone())
+                    .unwrap_or_else(|e| panic!("serde {def} {good}: {e}"));
+                assert_eq!(serde_json::to_value(&parsed).unwrap(), good, "{def}");
+            }
+        }
+        for reason in [
+            "missing",
+            "conflict",
+            "direction_unclear",
+            "version_mismatch",
+        ] {
+            let good = serde_json::json!({"kind": "unknown", "reason": reason});
+            assert_eq!(
+                errors(&schema, &good),
+                Vec::<String>::new(),
+                "{def}: {good}"
+            );
+            let parsed: Evidence<T> = serde_json::from_value(good.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), good, "{def}");
+        }
+        for bad_val in invalid_vals {
+            for bad in [
+                serde_json::json!({"kind": "confirmed", "value": bad_val, "source_ref": "osm:way/1"}),
+                serde_json::json!({"kind": "inferred", "value": bad_val, "rule_id": "r-1", "source_refs": []}),
+            ] {
+                assert!(!schema.is_valid(&bad), "schema {def} should reject {bad}");
+                assert!(
+                    serde_json::from_value::<Evidence<T>>(bad.clone()).is_err(),
+                    "serde {def} should reject {bad}"
+                );
+            }
+        }
+        let sample_valid = valid_vals[0];
+        for bad in [
+            serde_json::json!({"kind": "unknown", "reason": "missing", "value": sample_valid}),
+            serde_json::json!({"kind": "unknown", "reason": "missing", "value": null}),
+            serde_json::json!({"kind": "confirmed", "source_ref": "osm:way/1"}),
+            serde_json::json!({"kind": "inferred", "rule_id": "r-1", "source_refs": []}),
+        ] {
+            assert!(!schema.is_valid(&bad), "schema {def} should reject {bad}");
+            assert!(
+                serde_json::from_value::<Evidence<T>>(bad.clone()).is_err(),
+                "serde {def} should reject {bad}"
+            );
+        }
+    }
+
+    check_typed_evidence::<Crossing>(
+        "CrossingEvidence",
+        &["not_applicable", "across_oncoming", "no_crossing"],
+        &[
+            serde_json::json!("across"),
+            serde_json::json!("present"),
+            serde_json::json!("protected"),
+            serde_json::json!("AcrossOncoming"),
+            serde_json::json!(1),
+            serde_json::json!(true),
+            serde_json::json!(null),
+        ],
+    );
+    check_typed_evidence::<Signal>(
+        "SignalEvidence",
+        &["present", "absent"],
+        &[
+            serde_json::json!("yes"),
+            serde_json::json!("across_oncoming"),
+            serde_json::json!("protected"),
+            serde_json::json!("Present"),
+            serde_json::json!(1),
+            serde_json::json!(false),
+            serde_json::json!(null),
+        ],
+    );
+    check_typed_evidence::<Protection>(
+        "ProtectionEvidence",
+        &["protected", "unprotected"],
+        &[
+            serde_json::json!("partial"),
+            serde_json::json!("present"),
+            serde_json::json!("no_crossing"),
+            serde_json::json!("Protected"),
+            serde_json::json!(0),
+            serde_json::json!(true),
+            serde_json::json!(null),
+        ],
+    );
 }
 
 /// ABI error code `ErrorCode::ForbiddenWhileDriving` (`E_FORBIDDEN_WHILE_DRIVING`, 02 §2.1 #9)

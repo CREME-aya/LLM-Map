@@ -828,7 +828,7 @@
       ]
     },
     "VoiceCmd": {
-      "description": "Instruction to Kotlin's single TTS queue (05 §5, 05 §6.2, ADR-0008). No raw text crosses the boundary: speak carries either (template_id + numeric params) for fixed templates or content_ref for P3 history pack entries (P3 only, enforced by schema and Rust types).",
+      "description": "Instruction to Kotlin's single TTS queue (05 §5, 05 §5.1, 05 §6.2, ADR-0008). No raw text crosses the boundary: speak carries either (template_id + integer / snake_case enum params) for fixed templates or content_ref for P3 history pack entries (P3 only, enforced by schema and Rust types).",
       "oneOf": [
         {
           "type": "object",
@@ -857,7 +857,7 @@
             "params": {
               "type": "object",
               "additionalProperties": {
-                "type": "integer"
+                "$ref": "#/$defs/VoiceParamValue"
               }
             }
           }
@@ -904,6 +904,18 @@
               "type": "string"
             }
           }
+        }
+      ]
+    },
+    "VoiceParamValue": {
+      "description": "Fixed-template parameter value (05 §5.1): signed integer (e.g. distance_m, delta_eta_s) or schema-defined snake_case enum string (e.g. arrow, then_arrow, reason, target_kind). Raw natural-language text is forbidden.",
+      "oneOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
         }
       ]
     },

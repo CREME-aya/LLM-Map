@@ -1,0 +1,10 @@
+{"schema_version":1,"route_key":{"trip_id":"t1","trip_revision":"3","route_revision":"7","graph_version":"jp-2026.11.0"},"frame_seq":12,"sampled_at_monotonic_ms":100000,"valid_until_monotonic_ms":101000,"status":"tracking",
+ "upcoming":[{"action_required":true,"from_vehicle_m":220,
+   "maneuver":{"id":{"route_key":{"trip_id":"t1","trip_revision":"3","route_revision":"7","graph_version":"jp-2026.11.0"},"leg_index":0,"ordinal":4},"anchor":{"leg_index":0,"leg_shape_index":31,"along_route_cm":512300},
+     "arrow":"right","side_of_traffic":"left",
+     "crossing":{"kind":"confirmed","value":"across_oncoming","source_ref":"osm:way/1"},
+     "approach_signal":{"kind":"confirmed","value":"present","source_ref":"osm:node/2"},
+     "right_turn_protection":{"kind":"confirmed","value":"partial","source_ref":"osm:node/2"},
+     "approach_width_mm":{"kind":"inferred","value":5500,"rule_id":"w-1","source_refs":["osm:way/1"]},
+     "departure_width_mm":{"kind":"unknown","reason":"missing"},"advisory_flags":[]}}],
+ "refs":{}}

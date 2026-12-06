@@ -25,7 +25,7 @@ fn main_line() -> RouteBundle {
     serde_json::from_value(v["bundle"].clone()).unwrap()
 }
 
-fn ev(kind: &str, value: Value) -> Evidence {
+fn ev<T: serde::de::DeserializeOwned>(kind: &str, value: Value) -> Evidence<T> {
     let v = match kind {
         "unknown" => json!({"kind": "unknown", "reason": "missing"}),
         "confirmed" => json!({"kind": "confirmed", "value": value, "source_ref": "t"}),
@@ -36,11 +36,15 @@ fn ev(kind: &str, value: Value) -> Evidence {
     serde_json::from_value(v).unwrap()
 }
 
-fn c(v: &str) -> Evidence {
+fn c<T: serde::de::DeserializeOwned>(v: &str) -> Evidence<T> {
     ev("confirmed", json!(v))
 }
 
-fn unknown() -> Evidence {
+fn inf<T: serde::de::DeserializeOwned>(v: &str) -> Evidence<T> {
+    ev("inferred", json!(v))
+}
+
+fn unknown<T: serde::de::DeserializeOwned>() -> Evidence<T> {
     ev("unknown", Value::Null)
 }
 
@@ -118,7 +122,7 @@ fn expected_crossing(signal: (&str, &str), protection: (&str, &str)) -> Junction
     }
 }
 
-fn evidence(kv: (&str, &str)) -> Evidence {
+fn evidence<T: serde::de::DeserializeOwned>(kv: (&str, &str)) -> Evidence<T> {
     if kv.0 == "unknown" {
         unknown()
     } else {
@@ -335,7 +339,6 @@ fn predicates_and_names_per_class() {
 #[test]
 fn inferred_is_used_only_on_the_dangerous_side() {
     let base = main_line().legs[0].maneuvers[0].clone();
-    let inf = |v: &str| ev("inferred", json!(v));
     let right = |f: &dyn Fn(&mut Maneuver)| {
         let mut m = base.clone();
         plain(&mut m, Arrow::Right);

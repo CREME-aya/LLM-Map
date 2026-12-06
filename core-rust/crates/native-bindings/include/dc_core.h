@@ -131,7 +131,7 @@ typedef struct dc_session dc_session;
           *       | engine_reset
           *       | history_consent{on: bool} }      // P3 history commentary consent (default OFF; persists across routes)
           * out: {horizon? (only when frame_seq changed),
-          *       voice_cmds[speak{token, priority: p0|p1|p2|p3, template_id, params{name: int}}
+          *       voice_cmds[speak{token, priority: p0|p1|p2|p3, template_id, params{name: int | snake_case enum}}
           *                 | speak{token, priority: p3, content_ref}   // content_ref is P3-only (ADR-0008, 05 §6.2)
           *                 | stop{token}],
           *       ui_cmds[show_confirm{confirm_screen_id, override_id, expires_at_mono_ms}

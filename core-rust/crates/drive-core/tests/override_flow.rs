@@ -35,10 +35,10 @@ fn main_line() -> RouteBundle {
     let mut b: RouteBundle = serde_json::from_value(v["bundle"].clone()).unwrap();
     // Mark maneuver 1 (2.5 km right turn) as confirmed right_unprotected so refs.next /
     // refs.last populate per horizon.rs.
-    let ev = |val: &str| -> Evidence {
+    fn ev<T: serde::de::DeserializeOwned>(val: &str) -> Evidence<T> {
         serde_json::from_value(json!({"kind": "confirmed", "value": val, "source_ref": "test"}))
             .unwrap()
-    };
+    }
     let m1 = &mut b.legs[0].maneuvers[1];
     m1.crossing = ev("across_oncoming");
     m1.approach_signal = ev("absent");

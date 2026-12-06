@@ -278,7 +278,7 @@ pub struct TickOutput {
     /// Only present when `frame_seq` changed (04 §2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizon: Option<ManeuverHorizon>,
-    /// Instructions to Kotlin's single TTS queue (05 §5). Nothing emits them yet.
+    /// Instructions to Kotlin's single TTS queue (05 §5).
     pub voice_cmds: Vec<VoiceCmd>,
     pub ui_cmds: Vec<UiCmd>,
     pub planner_cmds: Vec<PlannerCmd>,
@@ -488,22 +488,126 @@ pub enum DismissReason {
     Superseded,
 }
 
-/// Voice command for Kotlin's single TTS queue (05 §5, 05 §6.2, ADR-0008). Raw text never
+/// Fixed-template parameter value (05 §5.1): either a signed integer (e.g. `distance_m`,
+/// `delta_eta_s`) or a schema-defined snake_case enum string (e.g. `arrow`, `then_arrow`,
+/// `reason`, `target_kind`). Raw display text is forbidden.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum VoiceParamValue {
+    Int(i64),
+    Enum(String),
+}
+
+impl VoiceParamValue {
+    pub fn int(v: i64) -> Self {
+        Self::Int(v)
+    }
+
+    pub fn enum_str(s: impl Into<String>) -> Self {
+        Self::Enum(s.into())
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(v) => Some(*v),
+            Self::Enum(_) => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Int(_) => None,
+            Self::Enum(s) => Some(s.as_str()),
+        }
+    }
+}
+
+impl From<i64> for VoiceParamValue {
+    fn from(v: i64) -> Self {
+        Self::Int(v)
+    }
+}
+
+impl From<i32> for VoiceParamValue {
+    fn from(v: i32) -> Self {
+        Self::Int(i64::from(v))
+    }
+}
+
+impl From<u32> for VoiceParamValue {
+    fn from(v: u32) -> Self {
+        Self::Int(i64::from(v))
+    }
+}
+
+/// Matches schema pattern `^[a-z][a-z0-9_]*$`.
+fn is_snake_case_enum(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+impl<'de> Deserialize<'de> for VoiceParamValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = VoiceParamValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a signed integer or snake_case enum string")
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(VoiceParamValue::Int(v))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                i64::try_from(v)
+                    .map(VoiceParamValue::Int)
+                    .map_err(|_| E::custom(format!("integer out of i64 range: {v}")))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if !is_snake_case_enum(v) {
+                    return Err(E::custom(format!(
+                        "voice param string must be snake_case enum (`^[a-z][a-z0-9_]*$`), got `{v}`"
+                    )));
+                }
+                Ok(VoiceParamValue::Enum(v.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                if !is_snake_case_enum(&v) {
+                    return Err(E::custom(format!(
+                        "voice param string must be snake_case enum (`^[a-z][a-z0-9_]*$`), got `{v}`"
+                    )));
+                }
+                Ok(VoiceParamValue::Enum(v))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+/// Voice command for Kotlin's single TTS queue (05 §5, 05 §5.1, 05 §6.2, ADR-0008). Raw text never
 /// crosses the boundary: `speak` carries either `(template_id, params)` for fixed templates
 /// or `content_ref` for P3 history pack entries (`priority: p3` only, enforced at both the
 /// Rust type level and JSON schema / serde level).
 /// TODO(abi-v1): tag field name `voice` is provisional.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceCmd {
-    /// Start a fixed-template utterance (`template_id` + numeric `params`, any priority).
-    /// Kotlin reports `tts_started` / `tts_done` / `tts_stopped` with the same `token`;
-    /// callbacks of older generations are ignored (05 §5).
+    /// Start a fixed-template utterance (`template_id` + integer / snake_case enum `params`,
+    /// any priority). Kotlin reports `tts_started` / `tts_done` / `tts_stopped` with the same
+    /// `token`; callbacks of older generations are ignored (05 §5).
     Speak {
         token: String,
         priority: VoicePriority,
         template_id: String,
-        /// Numbers only (ids are in `token` / `template_id`). Sorted keys: deterministic.
-        params: std::collections::BTreeMap<String, i64>,
+        /// Signed integers or snake_case enum strings only (05 §5.1). Sorted keys: deterministic.
+        params: std::collections::BTreeMap<String, VoiceParamValue>,
     },
     /// Start a P3 history commentary utterance referencing Kotlin's history pack (05 §6.2).
     /// Wire format: `{"voice":"speak","token":...,"priority":"p3","content_ref":...}`.
@@ -576,7 +680,7 @@ impl<'de> Deserialize<'de> for VoiceCmd {
             token: String,
             priority: VoicePriority,
             template_id: String,
-            params: std::collections::BTreeMap<String, i64>,
+            params: std::collections::BTreeMap<String, VoiceParamValue>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
