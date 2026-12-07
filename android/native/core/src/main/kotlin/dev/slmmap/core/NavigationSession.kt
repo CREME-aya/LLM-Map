@@ -160,6 +160,7 @@ class NavigationSession(
     private val activePlanReqIds = LinkedHashSet<String>()
     private var activePlanRankPolicyJson: ByteArray? = null
     private var activePlanRankProfileJson: ByteArray? = null
+    private val activePlanThroughAnchorAvoids = LinkedHashMap<String, AvoidTransition>()
 
     private val resendableState = ResendableState()
     private var lastFixSpeedCmS: Long? = null
@@ -735,6 +736,7 @@ class NavigationSession(
             factsJsonList = factsList,
             policyJson = activePlanRankPolicyJson,
             profileJson = activePlanRankProfileJson,
+            throughAnchorAvoids = activePlanThroughAnchorAvoids,
         )
         val rawResp = coreApi.rank(reqBytes)
         when (val env = WireCodec.decodeEnvelope(rawResp)) {
@@ -816,6 +818,7 @@ class NavigationSession(
                 activePlanRequestId = parsed.planRequestId
                 activePlanRankPolicyJson = call.rankPolicyJson
                 activePlanRankProfileJson = call.rankProfileJson
+                activePlanThroughAnchorAvoids.putAll(parsed.throughAnchorAvoids)
 
                 rearmWakeTimer(parsed.nextWakeMonoMs)
                 for (logEvent in parsed.log) {
@@ -1067,6 +1070,7 @@ class NavigationSession(
         activePlanRequestId = null
         activePlanRankPolicyJson = null
         activePlanRankProfileJson = null
+        activePlanThroughAnchorAvoids.clear()
     }
 
     private fun cancelAllActiveSearches() {
@@ -1088,6 +1092,7 @@ class NavigationSession(
         activePlanRequestId = null
         activePlanRankPolicyJson = null
         activePlanRankProfileJson = null
+        activePlanThroughAnchorAvoids.clear()
     }
 
     private fun shutdownOnActor() {

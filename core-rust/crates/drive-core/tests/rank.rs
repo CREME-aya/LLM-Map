@@ -1,13 +1,16 @@
 //! Unit and integration tests for `drive_core::rank` (`dc_rank`, 03 §3.2, `8b833a1`).
 
-use contracts::facts::{CandidateFacts, FactCounts, FactLabel, NarrowMeters};
+use contracts::facts::{CandidateFacts, FactCounts, FactJunction, FactLabel, NarrowMeters};
+use contracts::horizon::{Evidence, EvidenceKind, UnknownReason};
 use contracts::override_types::{Detour, Level, Weights};
+use contracts::plan::AvoidTransition;
 use contracts::rank::{
     DetourPolicyConfig, L3LevelScale, PenaltyPolicy, RankDropReason, RankPolicy, RankProfile,
     RankRequest,
 };
-use contracts::ErrorCode;
+use contracts::{ErrorCode, U64Str};
 use drive_core::rank::{combined_weight_permille, distance_penalty_ms, rank};
+use std::collections::BTreeMap;
 
 fn base_fact(id: &str, fp: &str, eta_ms: u64) -> CandidateFacts {
     CandidateFacts {
@@ -67,6 +70,7 @@ fn right_entry_replaces_arrival_right_turn_penalty() {
         facts: vec![normal_rt, arrival_entry, both, unknown_entry],
         policy: RankPolicy::default(),
         profile: RankProfile::default(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -136,6 +140,7 @@ fn l2_times_l3_weights_across_all_axes() {
         facts: vec![cand],
         policy: RankPolicy::default(),
         profile,
+        ..Default::default()
     })
     .unwrap();
 
@@ -162,6 +167,7 @@ fn detour_cap_drops_excessive_detours_but_keeps_baseline() {
         facts: vec![base.clone(), at_cap.clone(), over_cap.clone()],
         policy: RankPolicy::default(),
         profile: RankProfile::default(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -183,6 +189,7 @@ fn detour_cap_drops_excessive_detours_but_keeps_baseline() {
             detour: Detour::Tight,
             ..Default::default()
         },
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(tight_res.ranked.len(), 1);
@@ -200,6 +207,7 @@ fn detour_cap_drops_excessive_detours_but_keeps_baseline() {
             max_detour_ratio_permille: Some(1_100),
             ..Default::default()
         },
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(user_tight.ranked.len(), 1);
@@ -214,6 +222,7 @@ fn detour_cap_drops_excessive_detours_but_keeps_baseline() {
             max_detour_ratio_permille: Some(1_350),
             ..Default::default()
         },
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(user_max_valid.ranked.len(), 1);
@@ -231,6 +240,7 @@ fn detour_cap_drops_excessive_detours_but_keeps_baseline() {
                 max_detour_ratio_permille: Some(bad_ratio),
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::Schema, "ratio {bad_ratio}");
@@ -265,6 +275,7 @@ fn tiebreak_all_three_stages() {
         facts: vec![c_fp_b, c_fp_a, c_unk_win, c_eta_win],
         policy: RankPolicy::default(),
         profile: RankProfile::default(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -315,6 +326,7 @@ fn display_three_axes_are_raw_and_unweighted() {
             },
             ..Default::default()
         },
+        ..Default::default()
     })
     .unwrap();
 
@@ -387,6 +399,7 @@ fn integer_truncation_boundaries() {
         facts: vec![cand],
         policy,
         profile,
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(res.ranked[0].penalty_ms, 80);
@@ -415,6 +428,7 @@ fn filtering_dedup_empty_and_validation() {
         facts: vec![base, illegal, incomplete, wrong_gv, dup_slower],
         policy: RankPolicy::default(),
         profile: RankProfile::default(),
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(res.ranked.len(), 1);
@@ -439,6 +453,7 @@ fn filtering_dedup_empty_and_validation() {
         facts: vec![],
         policy: RankPolicy::default(),
         profile: RankProfile::default(),
+        ..Default::default()
     })
     .unwrap();
     assert!(empty.baseline_id.is_none());
@@ -456,6 +471,7 @@ fn filtering_dedup_empty_and_validation() {
                 merge_penalty_permille: ok_w,
                 ..Default::default()
             },
+            ..Default::default()
         })
         .is_ok());
     }
@@ -467,8 +483,83 @@ fn filtering_dedup_empty_and_validation() {
                 right_turn_penalty_permille: bad_w,
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::Schema, "weight {bad_w}");
     }
+}
+
+/// 03 §3.1: `through_anchor` candidates whose `junctions` still contain their avoided
+/// `(edge_in, edge_out)` transition are discarded with `RankDropReason::TargetNotAvoided`
+/// before baseline selection, deduplication, and scoring. Reversed or partial edge matches
+/// are NOT discarded.
+#[test]
+fn through_anchor_with_remaining_avoid_transition_is_discarded_in_rank() {
+    let junc = |r: &str, ein: u64, eout: u64, kind: &str| FactJunction {
+        ref_: r.into(),
+        edge_in: U64Str(ein),
+        edge_out: U64Str(eout),
+        kind: kind.into(),
+        evidence: Evidence {
+            kind: EvidenceKind::Unknown,
+            value: None,
+            source_ref: None,
+            observed_at: None,
+            rule_id: None,
+            source_refs: None,
+            reason: Some(UnknownReason::Missing),
+        },
+    };
+
+    let mut base = base_fact("c1", "fp-base", 600_000);
+    base.label = FactLabel::Baseline;
+    base.counts.right_unprotected = 1;
+    base.junctions = vec![junc("j1", 100, 200, "right_unprotected")];
+
+    // Faster than baseline, but still contains avoided transition (100, 200) -> MUST be dropped
+    // and never become baseline_id!
+    let mut bad_ta = base_fact("c2", "fp-bad-ta", 550_000);
+    bad_ta.label = FactLabel::ThroughAnchor;
+    bad_ta.junctions = vec![junc("j1", 100, 200, "right_unprotected")];
+
+    // Successfully avoids (100, 200) — even contains reversed (200, 100) and half-match (100, 999)
+    let mut good_ta = base_fact("c3", "fp-good-ta", 620_000);
+    good_ta.label = FactLabel::ThroughAnchor;
+    good_ta.junctions = vec![
+        junc("j1", 200, 100, "right_unprotected"),
+        junc("j2", 100, 999, "narrow"),
+    ];
+
+    let mut avoids = BTreeMap::new();
+    avoids.insert(
+        "c2".to_owned(),
+        AvoidTransition {
+            edge_in: U64Str(100),
+            edge_out: U64Str(200),
+        },
+    );
+    avoids.insert(
+        "c3".to_owned(),
+        AvoidTransition {
+            edge_in: U64Str(100),
+            edge_out: U64Str(200),
+        },
+    );
+
+    let res = rank(&RankRequest {
+        facts: vec![base, bad_ta, good_ta],
+        through_anchor_avoids: avoids,
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert_eq!(res.baseline_id.as_deref(), Some("c1"));
+    assert_eq!(res.base_eta_ms, Some(600_000));
+    let ids: Vec<&str> = res.ranked.iter().map(|r| r.candidate_id.as_str()).collect();
+    // c3 (620_000) beats c1 (600_000 + 45_000 = 645_000); c2 was dropped as target_not_avoided.
+    assert_eq!(ids, vec!["c3", "c1"]);
+    assert_eq!(res.dropped.len(), 1);
+    assert_eq!(res.dropped[0].candidate_id, "c2");
+    assert_eq!(res.dropped[0].reason, RankDropReason::TargetNotAvoided);
 }

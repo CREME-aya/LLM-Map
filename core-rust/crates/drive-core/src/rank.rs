@@ -264,10 +264,35 @@ pub fn rank(req: &RankRequest) -> Result<RouteComparison, CoreError> {
         });
     }
 
+    // 03 §3.1: discard any `through_anchor` candidate whose avoided `(edge_in, edge_out)`
+    // transition is still present in its `junctions` (same check as avoid chip (a)).
+    let mut after_avoid: Vec<&CandidateFacts> = Vec::with_capacity(same_version.len());
+    for f in same_version {
+        if let Some(&avoid) = req.through_anchor_avoids.get(&f.candidate_id) {
+            if crate::candidates::contains_avoid_transition(f, avoid) {
+                dropped.push(DroppedCandidate {
+                    candidate_id: f.candidate_id.clone(),
+                    reason: RankDropReason::TargetNotAvoided,
+                });
+                continue;
+            }
+        }
+        after_avoid.push(f);
+    }
+
+    if after_avoid.is_empty() {
+        return Ok(RouteComparison {
+            baseline_id: None,
+            base_eta_ms: None,
+            ranked: Vec::new(),
+            dropped,
+        });
+    }
+
     // Deduplicate by fingerprint (03 §3.2). Keep the deterministic winner per fingerprint:
     // smallest (eta_ms, label != Baseline, candidate_id).
     let mut by_fp: BTreeMap<&str, &CandidateFacts> = BTreeMap::new();
-    for f in same_version {
+    for f in after_avoid {
         match by_fp.get(f.fingerprint.as_str()) {
             None => {
                 by_fp.insert(f.fingerprint.as_str(), f);

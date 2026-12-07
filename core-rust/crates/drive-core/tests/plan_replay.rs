@@ -1,13 +1,90 @@
 //! Deterministic replay of a plan's candidate searches: `Session::plan_candidates` →
 //! one `start` at a time → `rank` (all_done | budget_expired). Team decision 2026-11-25.
-use contracts::plan::{CandidateLabel, CostingVariant, TripPlanSnapshot};
+use contracts::facts::{CandidateFacts, FactCounts, FactJunction, FactLabel, NarrowMeters};
+use contracts::horizon::{Evidence, EvidenceKind, UnknownReason};
+use contracts::plan::{
+    AvoidTransition, CandidateLabel, CostingVariant, PlanCandidatesRequest, TripPlanSnapshot,
+};
+use contracts::rank::{RankDropReason, RankRequest};
 use contracts::route::{RouteBundle, RouteCommitRequest};
 use contracts::tick::{Fix, PlannerCmd, RankReason, SearchPriority, TickInput, TickOutput};
 use contracts::{ErrorCode, RouteKey, U64Str};
-use drive_core::candidates::candidate_requests;
+use drive_core::candidates::{
+    candidate_requests, contains_avoid_transition, filter_through_anchor_results,
+    is_avoid_target_kind, is_through_anchor_valid, plan_additional_candidates,
+    select_through_anchor_avoids, AdditionalSearchContext, MAX_ACCEPTED_CANDIDATES,
+};
 use drive_core::planner::{PlanCommitState, PlanOkSearch, Slot};
+use drive_core::rank::rank;
 use drive_core::{Session, SessionConfig};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+fn make_fact(id: &str, label: FactLabel, fp: &str, eta_ms: u64) -> CandidateFacts {
+    CandidateFacts {
+        candidate_id: id.into(),
+        label,
+        plan_request_id: "p1".into(),
+        graph_version: "jp-2026.11.0".into(),
+        fingerprint: fp.into(),
+        legal: true,
+        complete: true,
+        eta_ms,
+        length_m: 5_000,
+        counts: FactCounts {
+            right_unprotected: 0,
+            right_signal_unknown_protection: 0,
+            right_signal_unknown: 0,
+            right_protected: 0,
+            right_entry: 0,
+            right_entry_unknown: 0,
+            merges: 0,
+        },
+        narrow_m: NarrowMeters {
+            confirmed: 0,
+            inferred: 0,
+        },
+        unknown_width_residential_m: 0,
+        unknown_length_m: 0,
+        junctions: Vec::new(),
+        through_anchors: Vec::new(),
+    }
+}
+
+fn make_junction(r: &str, edge_in: u64, edge_out: u64, kind: &str) -> FactJunction {
+    FactJunction {
+        ref_: r.into(),
+        edge_in: U64Str(edge_in),
+        edge_out: U64Str(edge_out),
+        kind: kind.into(),
+        evidence: Evidence {
+            kind: EvidenceKind::Unknown,
+            value: None,
+            source_ref: None,
+            observed_at: None,
+            rule_id: None,
+            source_refs: None,
+            reason: Some(UnknownReason::Missing),
+        },
+    }
+}
+
+fn stage2_req(
+    now_mono_ms: u64,
+    snapshot: &TripPlanSnapshot,
+    facts: Vec<CandidateFacts>,
+    user_requested_comparison: bool,
+) -> PlanCandidatesRequest {
+    PlanCandidatesRequest {
+        now_mono_ms,
+        eta_estimate_s: None,
+        snapshot: snapshot.clone(),
+        baseline_facts: Some(facts),
+        user_requested_comparison,
+        detour_policy: None,
+        max_detour_ratio_permille: None,
+    }
+}
 
 fn fixture(name: &str) -> Value {
     let p = format!(
@@ -82,8 +159,28 @@ fn budget_expired_fixture_leaves_no_waiting_search() {
         let now = step["now_mono_ms"].as_u64();
         let (cmds, log, next_wake) = match step["step"].as_str().unwrap() {
             "plan_candidates" => {
-                let o = s.plan_candidates(now.unwrap(), None, &snap);
-                assert_eq!(o.candidates.len(), 3);
+                let baseline_facts: Option<Vec<CandidateFacts>> = step
+                    .get("baseline_facts")
+                    .map(|v| serde_json::from_value(v.clone()).unwrap());
+                let user_req = step
+                    .get("user_requested_comparison")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let req = PlanCandidatesRequest {
+                    now_mono_ms: now.unwrap(),
+                    eta_estimate_s: None,
+                    snapshot: snap.clone(),
+                    baseline_facts: baseline_facts.clone(),
+                    user_requested_comparison: user_req,
+                    detour_policy: None,
+                    max_detour_ratio_permille: None,
+                };
+                let o = s.plan_candidates_req(&req);
+                if baseline_facts.is_none() {
+                    assert_eq!(o.candidates.len(), 1);
+                } else {
+                    assert_eq!(o.candidates.len(), 2);
+                }
                 (o.planner_cmds, o.log, o.next_wake_mono_ms)
             }
             "request" => {
@@ -113,16 +210,16 @@ fn budget_expired_fixture_leaves_no_waiting_search() {
     assert_eq!(max_running, 1, "at most one search at a time");
     // plan start → wake at the comparison budget (8000) before the watchdog (10000)
     assert_eq!(logs[0].1, Some(8_000));
-    // 8000: budget expired, c3 dropped without a start; r2 cancelled but still holds the slot
-    let w = whats(&logs[3].2);
+    // 8000 (step 4): budget expired, c3 dropped without a start; r2 cancelled but still holds the slot
+    let w = whats(&logs[4].2);
     assert!(w.contains(&"comparison_budget_expired"));
     assert!(w.contains(&"plan_ranked"));
     assert_eq!(w.iter().filter(|x| **x == "plan_search_dropped").count(), 1);
     assert_eq!(s.planner().plan().unwrap().queue.len(), 0);
     // watchdog of r2 (started 2000) still drives the wake while it holds the slot
-    assert_eq!(logs[3].1, Some(12_000));
+    assert_eq!(logs[4].1, Some(12_000));
     // r2's late ok only frees the slot
-    assert!(whats(&logs[5].2).contains(&"discarded_late"));
+    assert!(whats(&logs[6].2).contains(&"discarded_late"));
     assert!(
         matches!(s.planner().slot(), Slot::Running { req } if req.priority == SearchPriority::Reroute)
     );
@@ -131,13 +228,25 @@ fn budget_expired_fixture_leaves_no_waiting_search() {
 #[test]
 fn all_done_ranks_every_ok_in_request_order_and_stops() {
     let mut s = Session::new(SessionConfig::default());
-    let o = s.plan_candidates(0, Some(600), &snapshot(5, 0));
+    let snap = snapshot(5, 0);
+    let o = s.plan_candidates(0, Some(600), &snap);
     assert_eq!(o.distance_class, contracts::tick::DistanceClass::Short);
+    assert_eq!(o.candidates.len(), 1);
     assert_eq!(
         starts(&o.planner_cmds),
         vec![("r1".into(), SearchPriority::ExplicitPlan, Some("c1".into()))]
     );
+    // c1 finishes ok -> waits for Stage-2 additional-search decision (max_requests > 1)
     let o = s.tick(finished(500, "r1", "ok", Some("f1")));
+    assert!(o.planner_cmds.is_empty());
+    // Stage 2: only baseline returned (< 2 candidates within detour cap) -> 2 costing variants
+    let o = s.plan_candidates_req(&stage2_req(
+        500,
+        &snap,
+        vec![make_fact("c1", FactLabel::Baseline, "fp-base", 600_000)],
+        false,
+    ));
+    assert_eq!(o.candidates.len(), 2);
     assert_eq!(
         starts(&o.planner_cmds),
         vec![("r2".into(), SearchPriority::Comparison, Some("c2".into()))]
@@ -176,12 +285,13 @@ fn budget_expiry_while_baseline_runs_ranks_empty_and_cancels() {
     assert!(o.planner_cmds.contains(&PlannerCmd::Cancel {
         req_id: "r1".into()
     }));
+    // Only baseline was queued before Stage 2; nothing waited in queue to drop.
     assert_eq!(
         whats(&o.log)
             .iter()
             .filter(|x| **x == "plan_search_dropped")
             .count(),
-        2
+        0
     );
     assert!(matches!(s.planner().slot(), Slot::CancelRequested { .. }));
     // the running search keeps the slot: watchdog (5000) still requested
@@ -203,8 +313,20 @@ fn reroute_preempts_plan_search_and_plan_continues_after() {
         serde_json::from_value(json!({"trip_id":"t1","trip_revision":"3","route_revision":"7","graph_version":"jp-2026.11.0"}))
             .unwrap(),
     );
-    s.plan_candidates(0, None, &snapshot(2, 0));
-    s.tick(finished(100, "r1", "ok", Some("f1"))); // r2 = c2 comparison starts
+    let snap = snapshot(2, 0);
+    s.plan_candidates(0, None, &snap);
+    s.tick(finished(100, "r1", "ok", Some("f1")));
+    // Stage 2 queues c2 (1 remaining request under max_requests=2) and starts r2
+    let o = s.plan_candidates_req(&stage2_req(
+        100,
+        &snap,
+        vec![make_fact("c1", FactLabel::Baseline, "fp-base", 600_000)],
+        false,
+    ));
+    assert_eq!(
+        starts(&o.planner_cmds),
+        vec![("r2".into(), SearchPriority::Comparison, Some("c2".into()))]
+    );
     let o = s.request_search(200, SearchPriority::Reroute).unwrap();
     assert_eq!(
         o.planner_cmds,
@@ -230,8 +352,10 @@ fn same_plan_request_is_not_requeued_and_new_one_supersedes() {
     s.plan_candidates(0, None, &snapshot(3, 0));
     let o = s.plan_candidates(100, Some(60), &snapshot(3, 0));
     assert!(o.planner_cmds.is_empty());
+    assert!(o.candidates.is_empty());
     assert_eq!(o.distance_class, contracts::tick::DistanceClass::Long);
-    assert_eq!(s.planner().plan().unwrap().queue.len(), 2);
+    assert_eq!(s.planner().plan().unwrap().queue.len(), 0);
+    assert!(s.planner().plan().unwrap().awaiting_additional_decision);
     let mut p2 = snapshot(1, 0);
     p2.plan_request_id = "p2".into();
     let o = s.plan_candidates(200, None, &p2);
@@ -253,16 +377,15 @@ fn same_plan_request_is_not_requeued_and_new_one_supersedes() {
 
 #[test]
 fn candidate_requests_follow_caps_and_vias() {
+    // Stage 1 only emits baseline (with up to 2 engine alternates when vias is empty).
     let c = candidate_requests(&snapshot(7, 0));
-    assert_eq!(
-        c.len(),
-        3,
-        "baseline + 2 costing variants (no through_anchor yet)"
-    );
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].candidate_id, "c1");
     assert_eq!(c[0].label, CandidateLabel::Baseline);
+    assert_eq!(c[0].priority, SearchPriority::ExplicitPlan);
     assert_eq!(c[0].engine_alternates, 2);
-    assert_eq!(c[1].costing_variant, Some(CostingVariant::PreferTrunk));
-    assert_eq!(c[2].costing_variant, Some(CostingVariant::ServicePenalty));
+    assert_eq!(c[0].costing_variant, None);
+    assert_eq!(c[0].avoid, None);
     assert_eq!(candidate_requests(&snapshot(1, 0)).len(), 1);
     assert_eq!(candidate_requests(&snapshot(2, 1))[0].engine_alternates, 0);
 }
@@ -341,6 +464,13 @@ fn first_route_committed_by_plan_candidate_req_id() {
     let o = s.plan_candidates(100, Some(600), &snap);
     assert_eq!(starts(&o.planner_cmds)[0].0, "r1");
     let o = s.tick(finished_for(200, "r1", 3, "f1"));
+    assert!(o.planner_cmds.is_empty());
+    let o = s.plan_candidates_req(&stage2_req(
+        200,
+        &snap,
+        vec![make_fact("c1", FactLabel::Baseline, "fp-base", 600_000)],
+        false,
+    ));
     assert_eq!(starts(&o.planner_cmds)[0].0, "r2");
     let o = s.tick(finished_for(300, "r2", 3, "f2"));
     assert_eq!(
@@ -738,4 +868,516 @@ fn drive_start_hold_resets_on_slow_missing_speed_or_low_accuracy_fix() {
         s.planner().plan().unwrap().commit_state,
         PlanCommitState::ClosedDriving
     );
+}
+
+// ---- 03 §3.1 additional search triggers & through_anchor ----------------------------------
+
+/// 03 §3.1 item 2: when none of the 3 conditions hold (0 avoid targets on baseline, >= 2
+/// deduplicated candidates within the detour cap, and user did not request comparison),
+/// no additional searches are issued and Stage 2 immediately emits `rank{all_done}`.
+#[test]
+fn additional_search_skips_when_no_condition_matches() {
+    let mut s = Session::new(SessionConfig::default());
+    let snap = snapshot(5, 0);
+    let o = s.plan_candidates(0, Some(600), &snap);
+    assert_eq!(o.candidates.len(), 1);
+    assert_eq!(
+        starts(&o.planner_cmds),
+        vec![("r1".into(), SearchPriority::ExplicitPlan, Some("c1".into()))]
+    );
+    let o = s.tick(finished(200, "r1", "ok", Some("f1")));
+    assert!(o.planner_cmds.is_empty());
+
+    // Baseline (no avoid targets; non-avoid kinds right_protected/right_entry/merge ignored)
+    // + 1 distinct engine_alternate within detour cap (600s + 60s <= 780s).
+    let mut base = make_fact("c1", FactLabel::Baseline, "fp-base", 600_000);
+    base.junctions = vec![
+        make_junction("j1", 10, 11, "right_protected"),
+        make_junction("j2", 12, 13, "merge"),
+        make_junction("j3", 14, 15, "right_entry"),
+        make_junction("j4", 16, 17, "right_entry_unknown"),
+    ];
+    let alt = make_fact("alt1", FactLabel::EngineAlternate, "fp-alt1", 660_000);
+
+    let o = s.plan_candidates_req(&stage2_req(200, &snap, vec![base, alt], false));
+    assert!(o.candidates.is_empty(), "no additional searches");
+    assert_eq!(
+        ranks(&o.planner_cmds),
+        vec![(vec!["f1".into()], RankReason::AllDone)]
+    );
+    assert!(s.planner().plan().unwrap().searches_closed);
+}
+
+/// 03 §3.1 condition 1 (対象の難所が残る): baseline has avoid-chip targets (04 §2.2) while
+/// diversity is already sufficient (>= 2 within detour cap) -> issues ONLY `through_anchor`
+/// (up to 2, closest to origin first, deduplicated by `(edge_in, edge_out)`), NO `costing_variant`.
+#[test]
+fn condition1_remaining_avoid_targets_emits_only_through_anchor_max_two_in_origin_order() {
+    // Verify the exact 04 §2.2 avoid-chip target predicate.
+    for target in [
+        "right_unprotected",
+        "right_signal_unknown_protection",
+        "right_signal_unknown",
+        "narrow",
+    ] {
+        assert!(is_avoid_target_kind(target), "{target} must be a target");
+    }
+    for non_target in [
+        "right_protected",
+        "right_entry",
+        "right_entry_unknown",
+        "merge",
+        "other",
+    ] {
+        assert!(
+            !is_avoid_target_kind(non_target),
+            "{non_target} must not be a target"
+        );
+    }
+
+    // Baseline has: non-target, target #1 (duplicated with both right_unprotected and narrow
+    // on the same edge pair), non-target, target #2 (> 2^53 u64 IDs), target #3 (must be ignored
+    // because max 2 closest to origin).
+    let mut base = make_fact("c1", FactLabel::Baseline, "fp-base", 600_000);
+    base.junctions = vec![
+        make_junction("j1", 1, 2, "right_protected"),
+        make_junction("j2", 100, 200, "right_unprotected"),
+        make_junction("j3", 100, 200, "narrow"), // same transition as j2 -> deduplicated
+        make_junction("j4", 3, 4, "merge"),
+        make_junction(
+            "j5",
+            9_007_199_254_740_993,
+            9_007_199_254_740_994,
+            "right_signal_unknown",
+        ),
+        make_junction("j6", 300, 400, "right_signal_unknown_protection"),
+    ];
+    let selected = select_through_anchor_avoids(&base);
+    assert_eq!(
+        selected,
+        vec![
+            AvoidTransition {
+                edge_in: U64Str(100),
+                edge_out: U64Str(200),
+            },
+            AvoidTransition {
+                edge_in: U64Str(9_007_199_254_740_993),
+                edge_out: U64Str(9_007_199_254_740_994),
+            },
+        ]
+    );
+
+    // Drive through Session with >= 2 candidates within detour cap -> through_anchor ONLY.
+    let mut s = Session::new(SessionConfig::default());
+    let snap = snapshot(5, 0);
+    s.plan_candidates(0, Some(600), &snap);
+    s.tick(finished(200, "r1", "ok", Some("f1")));
+
+    let alt = make_fact("alt1", FactLabel::EngineAlternate, "fp-alt1", 650_000);
+    let o = s.plan_candidates_req(&stage2_req(200, &snap, vec![base, alt], false));
+    assert_eq!(o.candidates.len(), 2);
+    assert_eq!(o.candidates[0].candidate_id, "c2");
+    assert_eq!(o.candidates[0].label, CandidateLabel::ThroughAnchor);
+    assert_eq!(o.candidates[0].priority, SearchPriority::Comparison);
+    assert_eq!(o.candidates[0].engine_alternates, 0);
+    assert_eq!(o.candidates[0].costing_variant, None);
+    assert_eq!(
+        o.candidates[0].avoid,
+        Some(AvoidTransition {
+            edge_in: U64Str(100),
+            edge_out: U64Str(200),
+        })
+    );
+    assert_eq!(o.candidates[1].candidate_id, "c3");
+    assert_eq!(o.candidates[1].label, CandidateLabel::ThroughAnchor);
+    assert_eq!(
+        o.candidates[1].avoid,
+        Some(AvoidTransition {
+            edge_in: U64Str(9_007_199_254_740_993),
+            edge_out: U64Str(9_007_199_254_740_994),
+        })
+    );
+    // Verify U64Str serialization on CandidateRequest JSON
+    let json_val = serde_json::to_value(&o.candidates[1]).unwrap();
+    assert_eq!(json_val["label"], "through_anchor");
+    assert_eq!(json_val["avoid"]["edge_in"], "9007199254740993");
+    assert_eq!(json_val["avoid"]["edge_out"], "9007199254740994");
+    assert!(json_val.get("costing_variant").is_none());
+
+    // First through_anchor starts immediately
+    assert_eq!(
+        starts(&o.planner_cmds),
+        vec![("r2".into(), SearchPriority::Comparison, Some("c2".into()))]
+    );
+    let o = s.tick(finished(400, "r2", "ok", Some("f2")));
+    assert_eq!(
+        starts(&o.planner_cmds),
+        vec![("r3".into(), SearchPriority::Comparison, Some("c3".into()))]
+    );
+    let o = s.tick(finished(600, "r3", "ok", Some("f3")));
+    assert_eq!(
+        ranks(&o.planner_cmds),
+        vec![(
+            vec!["f1".into(), "f2".into(), "f3".into()],
+            RankReason::AllDone
+        )]
+    );
+}
+
+/// 03 §3.1 condition 2 (多様性が足りない): < 2 unique candidates remain within the detour cap
+/// (including baseline) -> issues ONLY `costing_variant` (`PreferTrunk`, `ServicePenalty`).
+/// Covers: (a) duplicate fingerprint with baseline, (b) engine_alternate over detour cap,
+/// (c) engine_alternate tightened out by L2 `max_detour_ratio_permille`, (d) at-cap boundary.
+#[test]
+fn condition2_lacking_diversity_dedup_and_detour_cap_triggers_costing_variant() {
+    let snap = snapshot(5, 0);
+    // Base ETA 600_000 ms (short < 30 min): default cap = min(180_000, 600_000 * 350/1000) = 180_000 ms.
+    let base = make_fact("c1", FactLabel::Baseline, "fp-base", 600_000);
+
+    // (a) Duplicate fingerprint -> only 1 unique candidate -> triggers costing_variant
+    {
+        let mut s = Session::new(SessionConfig::default());
+        s.plan_candidates(0, Some(600), &snap);
+        s.tick(finished(100, "r1", "ok", Some("f1")));
+        let dup = make_fact("alt1", FactLabel::EngineAlternate, "fp-base", 610_000);
+        let o = s.plan_candidates_req(&stage2_req(100, &snap, vec![base.clone(), dup], false));
+        assert_eq!(o.candidates.len(), 2);
+        assert_eq!(o.candidates[0].label, CandidateLabel::CostingVariant);
+        assert_eq!(
+            o.candidates[0].costing_variant,
+            Some(CostingVariant::PreferTrunk)
+        );
+        assert_eq!(o.candidates[1].label, CandidateLabel::CostingVariant);
+        assert_eq!(
+            o.candidates[1].costing_variant,
+            Some(CostingVariant::ServicePenalty)
+        );
+        assert!(o.candidates.iter().all(|c| c.avoid.is_none()));
+    }
+
+    // (b) Distinct fingerprint but 1 ms over detour cap (780_001 > 780_000) -> 1 remaining -> costing_variant
+    {
+        let mut s = Session::new(SessionConfig::default());
+        s.plan_candidates(0, Some(600), &snap);
+        s.tick(finished(100, "r1", "ok", Some("f1")));
+        let over = make_fact("alt1", FactLabel::EngineAlternate, "fp-alt1", 780_001);
+        let o = s.plan_candidates_req(&stage2_req(100, &snap, vec![base.clone(), over], false));
+        assert_eq!(o.candidates.len(), 2);
+        assert!(o
+            .candidates
+            .iter()
+            .all(|c| c.label == CandidateLabel::CostingVariant));
+    }
+
+    // (c) Exactly at detour cap (780_000 <= 780_000) -> 2 remaining -> NO additional search
+    {
+        let mut s = Session::new(SessionConfig::default());
+        s.plan_candidates(0, Some(600), &snap);
+        s.tick(finished(100, "r1", "ok", Some("f1")));
+        let at_cap = make_fact("alt1", FactLabel::EngineAlternate, "fp-alt1", 780_000);
+        let o = s.plan_candidates_req(&stage2_req(100, &snap, vec![base.clone(), at_cap], false));
+        assert!(o.candidates.is_empty());
+        assert_eq!(
+            ranks(&o.planner_cmds),
+            vec![(vec!["f1".into()], RankReason::AllDone)]
+        );
+    }
+
+    // (d) Tightened by L2 `max_detour_ratio_permille = 1100` (+60_000 ms cap): alt at 660_001
+    // is dropped -> 1 remaining -> triggers costing_variant
+    {
+        let mut s = Session::new(SessionConfig::default());
+        s.plan_candidates(0, Some(600), &snap);
+        s.tick(finished(100, "r1", "ok", Some("f1")));
+        let tight_over = make_fact("alt1", FactLabel::EngineAlternate, "fp-alt1", 660_001);
+        let mut req = stage2_req(100, &snap, vec![base, tight_over], false);
+        req.max_detour_ratio_permille = Some(1_100);
+        let o = s.plan_candidates_req(&req);
+        assert_eq!(o.candidates.len(), 2);
+        assert!(o
+            .candidates
+            .iter()
+            .all(|c| c.label == CandidateLabel::CostingVariant));
+    }
+}
+
+/// 03 §3.1 condition 3 (利用者が比較を求めた): issues both `through_anchor` and
+/// `costing_variant` in strict order `through_anchor` -> `costing_variant`, and on a
+/// post-rank "ほかの道も見る" request issues ONLY unissued kinds without duplicating already-run
+/// requests (respecting `commit_state == Open`).
+#[test]
+fn condition3_user_comparison_issues_both_and_reopens_only_unissued_kinds() {
+    let mut base = make_fact("c1", FactLabel::Baseline, "fp-base", 600_000);
+    base.junctions = vec![
+        make_junction("j1", 10, 20, "right_unprotected"),
+        make_junction("j2", 30, 40, "narrow"),
+    ];
+    let alt = make_fact("alt1", FactLabel::EngineAlternate, "fp-alt1", 630_000);
+    let snap = snapshot(5, 0);
+
+    // (a) user_requested_comparison = true right away -> 2 through_anchor then 2 costing_variant (total 5)
+    {
+        let mut s = Session::new(SessionConfig::default());
+        s.plan_candidates(0, Some(600), &snap);
+        s.tick(finished(100, "r1", "ok", Some("f1")));
+        let o = s.plan_candidates_req(&stage2_req(
+            100,
+            &snap,
+            vec![base.clone(), alt.clone()],
+            true,
+        ));
+        assert_eq!(o.candidates.len(), 4);
+        assert_eq!(o.candidates[0].label, CandidateLabel::ThroughAnchor);
+        assert_eq!(
+            o.candidates[0].avoid,
+            Some(AvoidTransition {
+                edge_in: U64Str(10),
+                edge_out: U64Str(20)
+            })
+        );
+        assert_eq!(o.candidates[1].label, CandidateLabel::ThroughAnchor);
+        assert_eq!(
+            o.candidates[1].avoid,
+            Some(AvoidTransition {
+                edge_in: U64Str(30),
+                edge_out: U64Str(40)
+            })
+        );
+        assert_eq!(o.candidates[2].label, CandidateLabel::CostingVariant);
+        assert_eq!(
+            o.candidates[2].costing_variant,
+            Some(CostingVariant::PreferTrunk)
+        );
+        assert_eq!(o.candidates[3].label, CandidateLabel::CostingVariant);
+        assert_eq!(
+            o.candidates[3].costing_variant,
+            Some(CostingVariant::ServicePenalty)
+        );
+    }
+
+    // (b) Stage 2 runs only through_anchor (diversity >= 2, user_requested = false) -> ranks.
+    // Then user taps "ほかの道も見る" on the comparison screen -> reopens and issues ONLY
+    // the 2 unissued costing_variants (c4, c5), NEVER re-issuing c2/c3!
+    {
+        let mut s = Session::new(SessionConfig::default());
+        s.plan_candidates(0, Some(600), &snap);
+        s.tick(finished(100, "r1", "ok", Some("f1")));
+        let o = s.plan_candidates_req(&stage2_req(
+            100,
+            &snap,
+            vec![base.clone(), alt.clone()],
+            false,
+        ));
+        assert_eq!(o.candidates.len(), 2);
+        assert!(o
+            .candidates
+            .iter()
+            .all(|c| c.label == CandidateLabel::ThroughAnchor));
+        s.tick(finished(300, "r2", "ok", Some("f2")));
+        let o = s.tick(finished(500, "r3", "ok", Some("f3")));
+        assert_eq!(
+            ranks(&o.planner_cmds),
+            vec![(
+                vec!["f1".into(), "f2".into(), "f3".into()],
+                RankReason::AllDone
+            )]
+        );
+
+        // User taps "ほかの道も見る" 5 s later on the comparison screen
+        let o = s.plan_candidates_req(&stage2_req(
+            5_500,
+            &snap,
+            vec![base.clone(), alt.clone()],
+            true,
+        ));
+        assert_eq!(o.candidates.len(), 2);
+        assert_eq!(o.candidates[0].candidate_id, "c4");
+        assert_eq!(
+            o.candidates[0].costing_variant,
+            Some(CostingVariant::PreferTrunk)
+        );
+        assert_eq!(o.candidates[1].candidate_id, "c5");
+        assert_eq!(
+            o.candidates[1].costing_variant,
+            Some(CostingVariant::ServicePenalty)
+        );
+        assert_eq!(
+            starts(&o.planner_cmds),
+            vec![("r4".into(), SearchPriority::Comparison, Some("c4".into()))]
+        );
+        s.tick(finished(5_700, "r4", "ok", Some("f4")));
+        let o = s.tick(finished(5_900, "r5", "ok", Some("f5")));
+        assert_eq!(
+            ranks(&o.planner_cmds),
+            vec![(
+                vec![
+                    "f1".into(),
+                    "f2".into(),
+                    "f3".into(),
+                    "f4".into(),
+                    "f5".into()
+                ],
+                RankReason::AllDone
+            )]
+        );
+
+        // Calling again when all 5 requests are spent emits nothing
+        let o = s.plan_candidates_req(&stage2_req(
+            6_000,
+            &snap,
+            vec![base.clone(), alt.clone()],
+            true,
+        ));
+        assert!(o.candidates.is_empty());
+        assert!(o.planner_cmds.is_empty());
+
+        // After committing a candidate (commit_state = Closed), reopening is refused
+        s.route_commit(&RouteCommitRequest {
+            req_id: "r1".into(),
+            expected_route_key: None,
+            bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+        })
+        .unwrap();
+        let o = s.plan_candidates_req(&stage2_req(6_500, &snap, vec![base, alt], true));
+        assert!(o.candidates.is_empty());
+        assert!(o.planner_cmds.is_empty());
+    }
+}
+
+/// 03 §3.1 caps: 5 total requests (`budget.max_requests.clamp(1, 5)`) and 7 accepted
+/// candidates, keeping `through_anchor` ahead of `costing_variant` when truncated.
+#[test]
+fn caps_enforce_five_requests_seven_accepted_candidates_and_order() {
+    let mut base = make_fact("c1", FactLabel::Baseline, "fp-base", 600_000);
+    base.junctions = vec![
+        make_junction("j1", 10, 20, "right_unprotected"),
+        make_junction("j2", 30, 40, "narrow"),
+    ];
+
+    // max_requests = 3 (1 baseline + 2 additional) with 2 avoid targets & lacking diversity:
+    // through_anchor comes first, so both additional slots go to through_anchor (0 costing_variant).
+    let snap3 = snapshot(3, 0);
+    let d = plan_additional_candidates(&AdditionalSearchContext {
+        snapshot: &snap3,
+        initial_facts: std::slice::from_ref(&base),
+        detour_policy: Default::default(),
+        tight: false,
+        user_requested_comparison: true,
+        requests_issued: 1,
+        accepted_candidates: 1,
+        next_candidate_seq: 2,
+        issued_avoids: &[],
+        issued_variants: &[],
+        candidate_avoids: &BTreeMap::new(),
+    });
+    assert_eq!(d.requests.len(), 2);
+    assert!(d
+        .requests
+        .iter()
+        .all(|r| r.label == CandidateLabel::ThroughAnchor));
+
+    // 7-accepted-candidate cap: if 6 candidates are already accepted, at most 1 request is emitted
+    // even when 4 request slots remain.
+    let snap5 = snapshot(5, 0);
+    let d6 = plan_additional_candidates(&AdditionalSearchContext {
+        snapshot: &snap5,
+        initial_facts: std::slice::from_ref(&base),
+        detour_policy: Default::default(),
+        tight: false,
+        user_requested_comparison: true,
+        requests_issued: 1,
+        accepted_candidates: MAX_ACCEPTED_CANDIDATES - 1,
+        next_candidate_seq: 2,
+        issued_avoids: &[],
+        issued_variants: &[],
+        candidate_avoids: &BTreeMap::new(),
+    });
+    assert_eq!(d6.requests.len(), 1);
+    assert_eq!(d6.requests[0].label, CandidateLabel::ThroughAnchor);
+
+    // At 7 accepted candidates, 0 additional requests are emitted.
+    let d7 = plan_additional_candidates(&AdditionalSearchContext {
+        snapshot: &snap5,
+        initial_facts: std::slice::from_ref(&base),
+        detour_policy: Default::default(),
+        tight: false,
+        user_requested_comparison: true,
+        requests_issued: 1,
+        accepted_candidates: MAX_ACCEPTED_CANDIDATES,
+        next_candidate_seq: 2,
+        issued_avoids: &[],
+        issued_variants: &[],
+        candidate_avoids: &BTreeMap::new(),
+    });
+    assert!(d7.requests.is_empty());
+}
+
+/// 03 §3.1 step 3: `through_anchor` candidate whose result still contains its `avoid`
+/// transition `(edge_in, edge_out)` is discarded (same check as avoid chip (a)) across
+/// `candidates` helpers, `Session::verify_through_anchor_candidate`, and `rank`.
+#[test]
+fn through_anchor_discards_candidate_when_avoid_transition_remains() {
+    let mut s = Session::new(SessionConfig::default());
+    let snap = snapshot(5, 0);
+    s.plan_candidates(0, Some(600), &snap);
+    s.tick(finished(100, "r1", "ok", Some("f1")));
+
+    let mut base = make_fact("c1", FactLabel::Baseline, "fp-base", 600_000);
+    base.counts.right_unprotected = 2;
+    base.junctions = vec![
+        make_junction("j1", 100, 200, "right_unprotected"),
+        make_junction("j2", 300, 400, "narrow"),
+    ];
+    let alt = make_fact("alt1", FactLabel::EngineAlternate, "fp-alt1", 640_000);
+    let o = s.plan_candidates_req(&stage2_req(100, &snap, vec![base.clone(), alt], false));
+    assert_eq!(o.candidates.len(), 2);
+
+    // c2 still passes (100, 200) -> MUST be discarded!
+    let mut c2_bad = make_fact("c2", FactLabel::ThroughAnchor, "fp-c2-bad", 590_000);
+    c2_bad.junctions = vec![make_junction("j1", 100, 200, "right_unprotected")];
+    // c3 avoids (300, 400) (even passes reversed (400, 300)) -> VALID!
+    let mut c3_good = make_fact("c3", FactLabel::ThroughAnchor, "fp-c3-good", 615_000);
+    c3_good.junctions = vec![make_junction("j1", 400, 300, "narrow")];
+
+    assert!(contains_avoid_transition(
+        &c2_bad,
+        AvoidTransition {
+            edge_in: U64Str(100),
+            edge_out: U64Str(200)
+        }
+    ));
+    assert!(!is_through_anchor_valid(&o.candidates[0], &c2_bad));
+    assert!(is_through_anchor_valid(&o.candidates[1], &c3_good));
+
+    let ta_results = [c2_bad.clone(), c3_good.clone()];
+    let (kept, discarded) = filter_through_anchor_results(&o.candidates, &ta_results);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].candidate_id, "c3");
+    assert_eq!(discarded, vec!["c2".to_owned()]);
+
+    // Session helper checks against the active plan's registered avoids
+    assert!(!s.verify_through_anchor_candidate("c2", &c2_bad));
+    assert!(s.verify_through_anchor_candidate("c3", &c3_good));
+    assert!(s.verify_through_anchor_candidate("c1", &base));
+
+    // Feeding the plan's avoids into `dc_rank` drops c2 as `target_not_avoided` and ranks c3 & c1
+    let avoids = s.plan_through_anchor_avoids().unwrap().clone();
+    let ranked = rank(&RankRequest {
+        facts: vec![base, c2_bad, c3_good],
+        through_anchor_avoids: avoids,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(ranked.baseline_id.as_deref(), Some("c1"));
+    assert_eq!(
+        ranked
+            .ranked
+            .iter()
+            .map(|r| r.candidate_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c3", "c1"]
+    );
+    assert_eq!(ranked.dropped.len(), 1);
+    assert_eq!(ranked.dropped[0].candidate_id, "c2");
+    assert_eq!(ranked.dropped[0].reason, RankDropReason::TargetNotAvoided);
 }

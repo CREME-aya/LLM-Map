@@ -18,7 +18,22 @@
           "items": { "$ref": "candidate-facts.schema.json" }
         },
         "policy": { "$ref": "#/$defs/RankPolicy" },
-        "profile": { "$ref": "#/$defs/RankProfile" }
+        "profile": { "$ref": "#/$defs/RankProfile" },
+        "through_anchor_avoids": {
+          "description": "Optional map of candidate_id -> {edge_in, edge_out} (U64Str) for through_anchor candidates (03 §3.1). Any candidate whose junctions still contain its avoided transition is dropped as target_not_avoided before ranking.",
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/AvoidTransition" }
+        }
+      }
+    },
+    "AvoidTransition": {
+      "description": "Directed edge transition (edge_in, edge_out) to avoid in a through_anchor candidate search (03 §3.1).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["edge_in", "edge_out"],
+      "properties": {
+        "edge_in": { "$ref": "common.schema.json#/$defs/U64Str" },
+        "edge_out": { "$ref": "common.schema.json#/$defs/U64Str" }
       }
     },
     "RankPolicy": {
@@ -193,6 +208,7 @@
         "not_legal",
         "not_complete",
         "graph_version_mismatch",
+        "target_not_avoided",
         "duplicate_fingerprint",
         "over_detour_cap"
       ]

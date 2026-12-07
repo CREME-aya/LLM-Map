@@ -1,0 +1,9 @@
+{
+  "facts": [],
+  "through_anchor_avoids": {
+    "c2": {
+      "edge_in": 100,
+      "edge_out": "200"
+    }
+  }
+}

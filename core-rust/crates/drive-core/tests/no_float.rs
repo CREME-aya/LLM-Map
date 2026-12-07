@@ -8,13 +8,14 @@ use std::path::Path;
 /// route index and ETA (route), alignment and bearing comparison (align), horizon (horizon),
 /// junction classes for the complex window (junction), the avoid chip's deadlines and detour
 /// cap (avoid), and the session glue that feeds them (session, planner).
-const FILES: [&str; 13] = [
+const FILES: [&str; 14] = [
     "geo.rs",
     "route.rs",
     "align.rs",
     "horizon.rs",
     "junction.rs",
     "avoid.rs",
+    "candidates.rs",
     "exchange.rs",
     "history.rs",
     "rank.rs",
@@ -23,13 +24,14 @@ const FILES: [&str; 13] = [
     "session.rs",
     "planner.rs",
 ];
-const LINT_GUARDED: [&str; 11] = [
+const LINT_GUARDED: [&str; 12] = [
     "geo.rs",
     "route.rs",
     "align.rs",
     "horizon.rs",
     "junction.rs",
     "avoid.rs",
+    "candidates.rs",
     "exchange.rs",
     "history.rs",
     "rank.rs",

@@ -92,11 +92,12 @@ pub fn validate_override(s: &mut Session, input: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `dc_plan_candidates(s, {now_mono_ms, eta_estimate_s?, snapshot})` →
-/// `Session::plan_candidates` result.
+/// `dc_plan_candidates(s, {now_mono_ms, eta_estimate_s?, snapshot, baseline_facts?,
+/// user_requested_comparison?, detour_policy?, max_detour_ratio_permille?})` →
+/// `Session::plan_candidates_req` result.
 pub fn plan_candidates(s: &mut Session, input: &[u8]) -> Vec<u8> {
     match serde_json::from_slice::<PlanCandidatesRequest>(input) {
-        Ok(r) => envelope_ok(&s.plan_candidates(r.now_mono_ms, r.eta_estimate_s, &r.snapshot)),
+        Ok(r) => envelope_ok(&s.plan_candidates_req(&r)),
         Err(e) => envelope_err(ErrorCode::Schema, &format!("plan_candidates: {e}")),
     }
 }

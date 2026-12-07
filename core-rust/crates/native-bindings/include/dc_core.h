@@ -42,20 +42,33 @@ typedef struct dc_session dc_session;
                                                          * Called on explicit actor close, never from a GC finalizer. */
 
 /* 5  */ dc_out   dc_plan_candidates(dc_session* s, dc_in req_json);
-         /* in : {now_mono_ms, eta_estimate_s?, snapshot: TripPlanSnapshot}
+         /* in : {now_mono_ms, eta_estimate_s?, snapshot: TripPlanSnapshot,
+          *       baseline_facts?: CandidateFacts[], user_requested_comparison?: bool,
+          *       detour_policy?: DetourPolicyConfig, max_detour_ratio_permille?: 1000..=1350|null}
           *      eta_estimate_s = pre-search ETA estimate (< 1800 -> short; >= 1800 or absent -> long)
+          *      Stage 1 (baseline_facts absent): queues baseline c1 (explicit_plan, up to 2 engine_alternates
+          *      when vias is empty). Stage 2 (baseline_facts present for the active plan_request_id):
+          *      evaluates 03 §3.1 additional-search triggers (baseline avoid targets -> through_anchor
+          *      max 2 closest to origin; < 2 deduplicated candidates within detour cap -> costing_variant
+          *      max 2; user_requested_comparison -> all unissued kinds) in order through_anchor ->
+          *      costing_variant, capped at 5 requests / 7 accepted candidates and comparison budget.
           * out: {plan_request_id, distance_class: short|long,
-          *       candidates[{candidate_id, label, priority, engine_alternates, costing_variant?}],
-          *       planner_cmds[] (the first start{..., candidate_id}; the rest come from dc_tick),
+          *       candidates[{candidate_id, label, priority, engine_alternates,
+          *                   costing_variant?, avoid?: {edge_in, edge_out}}],
+          *       planner_cmds[] (start{..., candidate_id} or rank{all_done|budget_expired}),
           *       next_wake_mono_ms: u64|null, log[]}
-          * Same plan_request_id as the current plan -> class kept, nothing re-queued; a new one
+          * Same plan_request_id without baseline_facts -> class kept, nothing re-queued; a new one
           * supersedes the current plan (its running search gets cancel). Unknown fields -> E_SCHEMA. */
 /* 6  */ dc_out   dc_rank(dc_in rank_req_json);
-         /* in : {facts: CandidateFacts[], policy?, profile?} (schema/route-comparison.schema.json; 03 §3.2)
+         /* in : {facts: CandidateFacts[], policy?, profile?,
+          *       through_anchor_avoids?: {candidate_id: {edge_in, edge_out}}}
+          *      (schema/route-comparison.schema.json; 03 §3.1 / §3.2)
           *      profile: *_penalty_permille (250..=4000, default 1000), max_detour_ratio_permille (1000..=1350 | null),
           *      l3_weights, detour. Integer-only 3-axis scoring (no floats), shared DetourPolicy with
-          *      dc_avoid_offer_eval (baseline always kept), L2 * L3 / 1000 per-mille weights (L3 low/normal/high
-          *      = 500/1000/2000), right_entry (+90 s replacement) and unknown_width_residential_m (+15 s / 100 m),
+          *      dc_avoid_offer_eval (baseline always kept), discards through_anchor candidates whose
+          *      avoided (edge_in, edge_out) transition remains in junctions (target_not_avoided),
+          *      L2 * L3 / 1000 per-mille weights (L3 low/normal/high = 500/1000/2000),
+          *      right_entry (+90 s replacement) and unknown_width_residential_m (+15 s / 100 m),
           *      tiebreak: score_ms -> eta_ms -> unknown_length_m -> fingerprint (lex).
           * out: RouteComparison {baseline_id, base_eta_ms, ranked[], dropped[]}
           *      display holds raw unweighted 3-axis figures (ETA unmodified). Malformed / out-of-range -> E_SCHEMA. */

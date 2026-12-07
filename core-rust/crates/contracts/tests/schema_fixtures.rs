@@ -619,6 +619,16 @@ mod tick {
                     "plan_candidates" => {
                         let snap = compile("trip-plan-snapshot");
                         assert!(snap.is_valid(&fx["snapshot"]), "{}", p.display());
+                        if let Some(facts) = step.get("baseline_facts").and_then(|v| v.as_array()) {
+                            let cf = compile("candidate-facts");
+                            for f in facts {
+                                assert_eq!(errors(&cf, f), Vec::<String>::new(), "{}", p.display());
+                                serde_json::from_value::<contracts::facts::CandidateFacts>(
+                                    f.clone(),
+                                )
+                                .unwrap();
+                            }
+                        }
                     }
                     o => panic!("{}: unknown step {o}", p.display()),
                 }
