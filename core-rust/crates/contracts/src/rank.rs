@@ -3,7 +3,9 @@
 
 use crate::facts::{CandidateFacts, FactLabel};
 use crate::override_types::{Detour, Weights};
+use crate::plan::AvoidTransition;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
@@ -42,7 +44,9 @@ fn ratio_permille_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::
     Ok(v)
 }
 
-fn opt_ratio_permille_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+pub(crate) fn opt_ratio_permille_u64<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u64>, D::Error> {
     match Option::<u64>::deserialize(d)? {
         None => Ok(None),
         Some(v) if (MAX_DETOUR_RATIO_PERMILLE_MIN..=MAX_DETOUR_RATIO_PERMILLE_MAX).contains(&v) => {
@@ -64,8 +68,9 @@ fn non_empty_opt_string<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-/// Request of `dc_rank`: `{facts[], policy?, profile?}` (02 §2.1 #6, 03 §3.2).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Request of `dc_rank`: `{facts[], policy?, profile?, through_anchor_avoids?}` (02 §2.1 #6,
+/// 03 §3.1 / §3.2).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RankRequest {
     pub facts: Vec<CandidateFacts>,
@@ -73,6 +78,12 @@ pub struct RankRequest {
     pub policy: RankPolicy,
     #[serde(default)]
     pub profile: RankProfile,
+    /// Optional map of `candidate_id -> AvoidTransition` for `through_anchor` candidates
+    /// (03 §3.1): any candidate whose `junctions` still contains its avoided `(edge_in,
+    /// edge_out)` transition is dropped with `RankDropReason::TargetNotAvoided` before
+    /// baseline selection, deduplication, and scoring.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub through_anchor_avoids: BTreeMap<String, AvoidTransition>,
 }
 
 /// Provisional policy parameters for `dc_rank` (03 §3.2, 07 §1).
@@ -270,6 +281,7 @@ pub enum RankDropReason {
     NotLegal,
     NotComplete,
     GraphVersionMismatch,
+    TargetNotAvoided,
     DuplicateFingerprint,
     OverDetourCap,
 }

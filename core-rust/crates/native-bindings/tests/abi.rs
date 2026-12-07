@@ -684,8 +684,9 @@ fn route_commit_rechecks_route_key() {
     }
 }
 
-/// dc_plan_candidates(s, {now_mono_ms, eta_estimate_s?, snapshot}) returns the
-/// Session::plan_candidates result; the plan's searches continue through dc_tick.
+/// dc_plan_candidates(s, {now_mono_ms, eta_estimate_s?, snapshot, baseline_facts?, ...})
+/// runs Stage 1 (baseline) and Stage 2 (03 §3.1 additional-search triggers + through_anchor
+/// avoid verification in dc_rank) end-to-end through the C ABI.
 #[test]
 fn plan_candidates_through_the_session() {
     unsafe {
@@ -706,8 +707,9 @@ fn plan_candidates_through_the_session() {
         let d = &v["data"];
         assert_eq!(d["plan_request_id"], "p1");
         assert_eq!(d["distance_class"], "short");
-        assert_eq!(d["candidates"].as_array().unwrap().len(), 3);
+        assert_eq!(d["candidates"].as_array().unwrap().len(), 1);
         assert_eq!(d["candidates"][0]["candidate_id"], "c1");
+        assert_eq!(d["candidates"][0]["label"], "baseline");
         let cmds = d["planner_cmds"].as_array().unwrap();
         assert_eq!(cmds.len(), 1, "{d}");
         assert_eq!(cmds[0]["cmd"], "start");
@@ -716,13 +718,79 @@ fn plan_candidates_through_the_session() {
         // short: comparison budget 100 + 3000 before the watchdog 100 + 5000
         assert_eq!(d["next_wake_mono_ms"], 3_100);
         assert!(d["log"].as_array().is_some());
-        // c1 returns ok -> the next candidate starts from dc_tick in the same session
+        // c1 returns ok -> waits for Stage-2 baseline_facts decision
         let rk = &cmds[0]["route_key"];
         let t = serde_json::json!({"now_mono_ms": 200, "events": [{"at_mono_ms": 200,
             "kind": "search_finished", "req_id": cmds[0]["req_id"], "route_key": rk,
             "graph_version": "jp-2026.11.0", "outcome": "ok", "facts_ref": "f1", "engine_ms": 100}]});
         let v = take(dc_tick(s, din(&serde_json::to_vec(&t).unwrap())));
-        assert_eq!(v["data"]["planner_cmds"][0]["candidate_id"], "c2", "{v}");
+        assert_eq!(
+            v["data"]["planner_cmds"].as_array().unwrap().len(),
+            0,
+            "{v}"
+        );
+
+        // Stage 2: baseline has 1 avoid target (right_unprotected) and < 2 candidates ->
+        // emits c2 (through_anchor with U64Str avoid), c3 (prefer_trunk), c4 (service_penalty)
+        // in strict order through_anchor -> costing_variant under max_requests = 5.
+        let base_facts = serde_json::json!({
+            "candidate_id": "c1", "label": "baseline", "plan_request_id": "p1",
+            "graph_version": "jp-2026.11.0", "fingerprint": "fp-base",
+            "legal": true, "complete": true, "eta_ms": 600000, "length_m": 5000,
+            "counts": {"right_unprotected": 1, "right_signal_unknown_protection": 0,
+                "right_signal_unknown": 0, "right_protected": 0, "right_entry": 0, "merges": 0},
+            "narrow_m": {"confirmed": 0, "inferred": 0},
+            "unknown_width_residential_m": 0, "unknown_length_m": 0,
+            "junctions": [{
+                "ref": "j1", "edge_in": "100", "edge_out": "200",
+                "kind": "right_unprotected",
+                "evidence": {"kind": "unknown", "reason": "missing"}
+            }],
+            "through_anchors": []
+        });
+        let stage2 = serde_json::json!({
+            "now_mono_ms": 200,
+            "snapshot": snapshot,
+            "baseline_facts": [base_facts]
+        });
+        let v2 = take(dc_plan_candidates(
+            s,
+            din(&serde_json::to_vec(&stage2).unwrap()),
+        ));
+        assert_eq!(v2["ok"], true, "{v2}");
+        let cands2 = v2["data"]["candidates"].as_array().unwrap();
+        assert_eq!(cands2.len(), 3, "{v2}");
+        assert_eq!(cands2[0]["candidate_id"], "c2");
+        assert_eq!(cands2[0]["label"], "through_anchor");
+        assert_eq!(cands2[0]["avoid"]["edge_in"], "100");
+        assert_eq!(cands2[0]["avoid"]["edge_out"], "200");
+        assert_eq!(cands2[1]["candidate_id"], "c3");
+        assert_eq!(cands2[1]["label"], "costing_variant");
+        assert_eq!(cands2[1]["costing_variant"], "prefer_trunk");
+        assert_eq!(cands2[2]["candidate_id"], "c4");
+        assert_eq!(cands2[2]["label"], "costing_variant");
+        assert_eq!(cands2[2]["costing_variant"], "service_penalty");
+        assert_eq!(v2["data"]["planner_cmds"][0]["candidate_id"], "c2", "{v2}");
+
+        // Verify dc_rank discards a through_anchor candidate whose avoid transition remains
+        let mut bad_ta = base_facts.clone();
+        bad_ta["candidate_id"] = "c2".into();
+        bad_ta["label"] = "through_anchor".into();
+        bad_ta["fingerprint"] = "fp-ta-bad".into();
+        bad_ta["eta_ms"] = serde_json::json!(590000);
+        let rank_req = serde_json::json!({
+            "facts": [base_facts, bad_ta],
+            "through_anchor_avoids": {
+                "c2": {"edge_in": "100", "edge_out": "200"}
+            }
+        });
+        let rv = take(dc_rank(din(&serde_json::to_vec(&rank_req).unwrap())));
+        assert_eq!(rv["ok"], true, "{rv}");
+        assert_eq!(rv["data"]["ranked"].as_array().unwrap().len(), 1, "{rv}");
+        assert_eq!(rv["data"]["ranked"][0]["candidate_id"], "c1");
+        assert_eq!(rv["data"]["dropped"][0]["candidate_id"], "c2");
+        assert_eq!(rv["data"]["dropped"][0]["reason"], "target_not_avoided");
+
         // without an estimate a new plan is long
         let mut snap2 = snapshot.clone();
         snap2["plan_request_id"] = "p2".into();
@@ -732,10 +800,14 @@ fn plan_candidates_through_the_session() {
             din(&serde_json::to_vec(&req).unwrap()),
         ));
         assert_eq!(v["data"]["distance_class"], "long", "{v}");
-        // schema errors: unknown field, missing snapshot, bad JSON
+        // schema errors: unknown field, missing snapshot, bad JSON, out-of-range detour ratio
         for bad in [
             serde_json::to_vec(
                 &serde_json::json!({"now_mono_ms": 1, "snapshot": snapshot, "extra": 1}),
+            )
+            .unwrap(),
+            serde_json::to_vec(
+                &serde_json::json!({"now_mono_ms": 1, "snapshot": snapshot, "max_detour_ratio_permille": 1351}),
             )
             .unwrap(),
             br#"{"now_mono_ms":1}"#.to_vec(),

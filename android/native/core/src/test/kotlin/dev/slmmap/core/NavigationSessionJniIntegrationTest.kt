@@ -867,9 +867,21 @@ class NavigationSessionJniIntegrationTest {
                 assertTrue(WireCodec.decodeEnvelope(planResp) is DcEnvelope.Ok)
                 assertEquals(listOf("c1"), startedCandidates.toList())
 
-                // At +2000ms: c1 finishes -> c2 starts
+                // At +2000ms: c1 finishes -> Stage 2 planCandidates with baseline_facts starts c2
                 advanceTimeBy(2_000L)
                 runCurrent()
+                val stage2ReqBytes = buildJsonObject {
+                    put("now_mono_ms", clock.nowMonoMs())
+                    put("snapshot", snapshot)
+                    put(
+                        "baseline_facts",
+                        buildJsonArray {
+                            add(Json.parseToJsonElement(String(buildMinimalFactsBytes("c1", graphVersion, etaMs = 600_000L), Charsets.UTF_8)))
+                        },
+                    )
+                }.toString().toByteArray(Charsets.UTF_8)
+                val stage2Resp = session.planCandidates(stage2ReqBytes).await()
+                assertTrue(WireCodec.decodeEnvelope(stage2Resp) is DcEnvelope.Ok)
                 assertEquals(listOf("c1", "c2"), startedCandidates.toList())
                 assertTrue(ui.rankResults.isEmpty())
 

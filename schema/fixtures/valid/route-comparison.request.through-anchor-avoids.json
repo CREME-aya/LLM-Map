@@ -1,0 +1,66 @@
+{
+  "facts": [
+    {
+      "candidate_id": "c1",
+      "label": "baseline",
+      "plan_request_id": "p1",
+      "graph_version": "jp-2026.11.0",
+      "fingerprint": "fp-base",
+      "legal": true,
+      "complete": true,
+      "eta_ms": 600000,
+      "length_m": 5000,
+      "counts": {
+        "right_unprotected": 1,
+        "right_signal_unknown_protection": 0,
+        "right_signal_unknown": 0,
+        "right_protected": 0,
+        "right_entry": 0,
+        "merges": 0
+      },
+      "narrow_m": { "confirmed": 0, "inferred": 0 },
+      "unknown_width_residential_m": 0,
+      "unknown_length_m": 0,
+      "junctions": [
+        {
+          "ref": "j1",
+          "edge_in": "9007199254740993",
+          "edge_out": "9007199254740994",
+          "kind": "right_unprotected",
+          "evidence": { "kind": "unknown", "reason": "missing" }
+        }
+      ],
+      "through_anchors": []
+    },
+    {
+      "candidate_id": "c2",
+      "label": "through_anchor",
+      "plan_request_id": "p1",
+      "graph_version": "jp-2026.11.0",
+      "fingerprint": "fp-ta",
+      "legal": true,
+      "complete": true,
+      "eta_ms": 620000,
+      "length_m": 5200,
+      "counts": {
+        "right_unprotected": 0,
+        "right_signal_unknown_protection": 0,
+        "right_signal_unknown": 0,
+        "right_protected": 0,
+        "right_entry": 0,
+        "merges": 0
+      },
+      "narrow_m": { "confirmed": 0, "inferred": 0 },
+      "unknown_width_residential_m": 0,
+      "unknown_length_m": 0,
+      "junctions": [],
+      "through_anchors": []
+    }
+  ],
+  "through_anchor_avoids": {
+    "c2": {
+      "edge_in": "9007199254740993",
+      "edge_out": "9007199254740994"
+    }
+  }
+}

@@ -481,11 +481,18 @@ data class TickOutput(
     val log: List<LogEvent>,
 )
 
+/** Directed edge transition `(edge_in, edge_out)` (U64Str) avoided by a `through_anchor` candidate (03 §3.1). */
+data class AvoidTransition(
+    val edgeIn: String,
+    val edgeOut: String,
+)
+
 data class PlanCandidatesOutput(
     val planRequestId: String,
     val plannerCmds: List<PlannerCmd>,
     val nextWakeMonoMs: Long?,
     val log: List<LogEvent>,
+    val throughAnchorAvoids: Map<String, AvoidTransition> = emptyMap(),
 )
 
 sealed interface DcEnvelope {
@@ -964,11 +971,22 @@ object WireCodec {
 
     fun decodePlanCandidatesOutput(data: JsonElement): PlanCandidatesOutput {
         val obj = data.jsonObject
+        val avoids = LinkedHashMap<String, AvoidTransition>()
+        for (candEl in obj["candidates"]?.takeUnless { it is JsonNull }?.jsonArray.orEmpty()) {
+            val candObj = candEl.jsonObject
+            val avoidObj = candObj["avoid"]?.takeUnless { it is JsonNull }?.jsonObject ?: continue
+            val cid = candObj.requireString("candidate_id")
+            avoids[cid] = AvoidTransition(
+                edgeIn = avoidObj.requireString("edge_in"),
+                edgeOut = avoidObj.requireString("edge_out"),
+            )
+        }
         return PlanCandidatesOutput(
             planRequestId = obj.requireString("plan_request_id"),
             plannerCmds = obj["planner_cmds"]?.jsonArray?.map { decodePlannerCmd(it.jsonObject) }.orEmpty(),
             nextWakeMonoMs = obj["next_wake_mono_ms"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.longOrNull,
             log = obj["log"]?.jsonArray?.map { decodeLogEvent(it.jsonObject) }.orEmpty(),
+            throughAnchorAvoids = avoids,
         )
     }
 
@@ -993,15 +1011,35 @@ object WireCodec {
     }
 
     /**
-     * Assembles `{facts: [...], policy?, profile?}` embedding each raw `CandidateFacts` byte slice
-     * without re-serializing it (docs 02 §2.1).
+     * Assembles `{facts: [...], policy?, profile?, through_anchor_avoids?}` embedding each raw
+     * `CandidateFacts` byte slice without re-serializing it (docs 02 §2.1, 03 §3.1).
      */
     fun buildRankRequest(
         factsJsonList: List<ByteArray>,
         policyJson: ByteArray? = null,
         profileJson: ByteArray? = null,
+        throughAnchorAvoids: Map<String, AvoidTransition> = emptyMap(),
     ): ByteArray {
-        val total = factsJsonList.sumOf { it.size + 1 } + (policyJson?.size ?: 0) + (profileJson?.size ?: 0) + 64
+        val avoidsJson = if (throughAnchorAvoids.isEmpty()) {
+            null
+        } else {
+            buildJsonObject {
+                for ((cid, avoid) in throughAnchorAvoids) {
+                    put(
+                        cid,
+                        buildJsonObject {
+                            put("edge_in", avoid.edgeIn)
+                            put("edge_out", avoid.edgeOut)
+                        },
+                    )
+                }
+            }.toString().toByteArray(Charsets.UTF_8)
+        }
+        val total = factsJsonList.sumOf { it.size + 1 } +
+            (policyJson?.size ?: 0) +
+            (profileJson?.size ?: 0) +
+            (avoidsJson?.size ?: 0) +
+            96
         val out = ByteArrayOutputStream(total)
         out.write("""{"facts":[""".toByteArray(Charsets.UTF_8))
         factsJsonList.forEachIndexed { idx, bytes ->
@@ -1016,6 +1054,10 @@ object WireCodec {
         if (profileJson != null) {
             out.write(""","profile":""".toByteArray(Charsets.UTF_8))
             out.write(profileJson)
+        }
+        if (avoidsJson != null) {
+            out.write(""","through_anchor_avoids":""".toByteArray(Charsets.UTF_8))
+            out.write(avoidsJson)
         }
         out.write('}'.code)
         return out.toByteArray()

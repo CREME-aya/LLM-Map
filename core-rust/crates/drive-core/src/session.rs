@@ -17,14 +17,16 @@ use crate::voice::{
     ms_to_signed_s, RouteChangeReason, VoiceConfig, VoiceScheduler, TEMPLATE_AVOID_CHIP,
     TEMPLATE_OVERRIDE_CONFIRM,
 };
-use contracts::facts::{AvoidDeclineReason, AvoidOfferEvalRequest, AvoidOfferEvalResult};
+use contracts::facts::{
+    AvoidDeclineReason, AvoidOfferEvalRequest, AvoidOfferEvalResult, CandidateFacts,
+};
 use contracts::horizon::{HorizonStatus, ManeuverHorizon, ManeuverId, UPCOMING_MAX};
 use contracts::override_types::{
     Detour, IntentContract, JunctionMode, JunctionPreference, OverrideAction,
     PersonalRoutingOverride, RejectCode, SchemaV1, ValidateOverrideRequest, ValidateOverrideResult,
     Weights,
 };
-use contracts::plan::{PlanCandidates, TripPlanSnapshot};
+use contracts::plan::{AvoidTransition, PlanCandidates, PlanCandidatesRequest, TripPlanSnapshot};
 use contracts::rank::{
     DetourPolicyConfig, L3LevelScale, PenaltyPolicy, L2_PENALTY_PERMILLE_MAX,
     L2_PENALTY_PERMILLE_MIN, MAX_DETOUR_RATIO_PERMILLE_MAX, MAX_DETOUR_RATIO_PERMILLE_MIN,
@@ -1352,47 +1354,128 @@ impl Session {
         self.history.note_p2_token(&token);
     }
 
-    /// `dc_plan_candidates` body (team decision 2026-11-25): fixes the plan's distance
-    /// class (`begin_plan`), builds the ordered `CandidateRequest[]`, queues their searches
-    /// and returns the first `start` (one search at a time; the rest start from `dc_tick`
-    /// as each `search_finished` arrives). The plan ends with one `rank` in `planner_cmds`.
-    /// Candidate searches use `route_key {trip_id, trip_revision, route_revision: 0,
-    /// graph_version}` from the snapshot.
-    /// Called by `dc_plan_candidates(s, {now_mono_ms, eta_estimate_s?, snapshot})`.
-    /// TODO(abi-v1): route_revision 0 for a plan without a committed route is provisional;
-    /// `budget.deadline_ms` is not used (its relation to the comparison budget is unspecified).
+    /// `dc_plan_candidates` Stage-1 convenience wrapper (`baseline_facts: None`,
+    /// `user_requested_comparison: false`). See [`Session::plan_candidates_req`] for the full
+    /// 2-stage 03 §3.1 contract.
     pub fn plan_candidates(
         &mut self,
         now_mono_ms: u64,
         eta_estimate_s: Option<u64>,
         snapshot: &TripPlanSnapshot,
     ) -> PlanCandidates {
+        let req = PlanCandidatesRequest {
+            now_mono_ms,
+            eta_estimate_s,
+            snapshot: snapshot.clone(),
+            baseline_facts: None,
+            user_requested_comparison: false,
+            detour_policy: None,
+            max_detour_ratio_permille: None,
+        };
+        self.plan_candidates_req(&req)
+    }
+
+    /// `dc_plan_candidates` body (02 §2.1 #5, 03 §3.1):
+    /// - Stage 1 (`req.baseline_facts` is `None`): fixes `distance_class`, queues `baseline`
+    ///   (`c1`, `explicit_plan`) with `route_key {trip_id, trip_revision, route_revision: "0",
+    ///   graph_version}` (03 §3.1), and returns the first `start`. Same `plan_request_id` as
+    ///   the current plan is idempotent (keeps `distance_class`, does not re-queue).
+    /// - Stage 2 (`req.baseline_facts` is `Some(facts)`): evaluates the 3 additional-search
+    ///   conditions of 03 §3.1 (`through_anchor` → `costing_variant`, capped at 5 requests /
+    ///   7 accepted candidates and comparison budget). If none apply and baseline finished,
+    ///   emits `rank{all_done}`. Also reopens a closed plan (`commit_state == Open`) when
+    ///   `user_requested_comparison == true` to issue any unissued candidate kinds.
+    ///
+    /// TODO(abi-v1): `budget.deadline_ms` is not yet applied to the comparison budget.
+    pub fn plan_candidates_req(&mut self, req: &PlanCandidatesRequest) -> PlanCandidates {
         let mut fx = Effects::default();
         let mut extra_log = Vec::new();
-        let now = self.clamp_now(now_mono_ms, &mut extra_log);
+        let now = self.clamp_now(req.now_mono_ms, &mut extra_log);
         self.refresh_eta(now);
-        let candidates = crate::candidates::candidate_requests(snapshot);
+        let snapshot = &req.snapshot;
         let route_key = RouteKey {
             trip_id: snapshot.trip_id.clone(),
             trip_revision: snapshot.trip_revision,
             route_revision: contracts::U64Str(0),
             graph_version: snapshot.graph_version.clone(),
         };
-        let searches = candidates
-            .iter()
-            .map(|c| PlanSearch {
-                candidate_id: c.candidate_id.clone(),
-                priority: c.priority,
-            })
-            .collect();
-        let distance_class = self.planner.begin_plan_with(
-            now,
-            &snapshot.plan_request_id,
-            eta_estimate_s,
-            Some(route_key),
-            searches,
-            &mut fx,
-        );
+        let same_plan = self
+            .planner
+            .plan()
+            .is_some_and(|p| p.plan_request_id == snapshot.plan_request_id);
+
+        let (distance_class, candidates) = match &req.baseline_facts {
+            None => {
+                let baseline = crate::candidates::baseline_request(snapshot);
+                let max_requests = snapshot
+                    .budget
+                    .max_requests
+                    .clamp(1, crate::candidates::MAX_REQUESTS);
+                let dc = self.planner.begin_plan_stage1(
+                    now,
+                    &snapshot.plan_request_id,
+                    req.eta_estimate_s,
+                    route_key,
+                    PlanSearch {
+                        candidate_id: baseline.candidate_id.clone(),
+                        priority: baseline.priority,
+                    },
+                    max_requests,
+                    req.user_requested_comparison,
+                    &mut fx,
+                );
+                let out_candidates = if same_plan {
+                    Vec::new()
+                } else {
+                    vec![baseline]
+                };
+                (dc, out_candidates)
+            }
+            Some(initial_facts) => {
+                let dc = if same_plan {
+                    self.planner.plan().expect("same_plan").distance_class
+                } else {
+                    self.planner.begin_plan_for_additional(
+                        now,
+                        &snapshot.plan_request_id,
+                        req.eta_estimate_s,
+                        route_key,
+                        req.user_requested_comparison,
+                        &mut fx,
+                    )
+                };
+                let detour_cfg = req.detour_policy.unwrap_or_default();
+                let detour_policy =
+                    rank::effective_detour_policy(&detour_cfg, req.max_detour_ratio_permille);
+                let plan = self.planner.plan().expect("plan initialized");
+                let user_req = plan.user_requested_comparison || req.user_requested_comparison;
+                let decision = crate::candidates::plan_additional_candidates(
+                    &crate::candidates::AdditionalSearchContext {
+                        snapshot,
+                        initial_facts,
+                        detour_policy,
+                        tight: false,
+                        user_requested_comparison: user_req,
+                        requests_issued: plan.requests_issued,
+                        accepted_candidates: plan.total_accepted_candidates(),
+                        next_candidate_seq: plan.next_candidate_seq,
+                        issued_avoids: &plan.issued_avoids,
+                        issued_variants: &plan.issued_variants,
+                        candidate_avoids: &plan.candidate_avoids,
+                    },
+                );
+                let emitted = self.planner.apply_additional_plan_searches(
+                    now,
+                    &snapshot.plan_request_id,
+                    decision.requests,
+                    decision.accepted_initial_count,
+                    user_req,
+                    &mut fx,
+                );
+                (dc, emitted)
+            }
+        };
+
         let out = self.finish(now, fx, extra_log);
         PlanCandidates {
             plan_request_id: snapshot.plan_request_id.clone(),
@@ -1402,6 +1485,31 @@ impl Session {
             next_wake_mono_ms: out.next_wake_mono_ms,
             log: out.log,
         }
+    }
+
+    /// Map of `candidate_id -> AvoidTransition` for every `through_anchor` search issued in
+    /// the current plan (03 §3.1).
+    pub fn plan_through_anchor_avoids(&self) -> Option<&BTreeMap<String, AvoidTransition>> {
+        self.planner.plan().map(|p| &p.candidate_avoids)
+    }
+
+    /// Verifies a `through_anchor` candidate result against its registered `avoid` transition
+    /// on the current plan (03 §3.1 item 2 step 3): returns `false` if the avoided
+    /// `(edge_in, edge_out)` transition is still present in `facts.junctions`.
+    pub fn verify_through_anchor_candidate(
+        &self,
+        candidate_id: &str,
+        facts: &CandidateFacts,
+    ) -> bool {
+        let Some(avoid) = self
+            .planner
+            .plan()
+            .and_then(|p| p.candidate_avoids.get(candidate_id))
+            .copied()
+        else {
+            return true;
+        };
+        !crate::candidates::contains_avoid_transition(facts, avoid)
     }
 
     /// Planner hook: fix the distance class of a plan_request without queueing candidate

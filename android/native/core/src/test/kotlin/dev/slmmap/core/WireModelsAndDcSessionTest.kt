@@ -421,4 +421,52 @@ class WireModelsAndDcSessionTest {
         assertTrue("current_detour" !in contractObj)
         assertTrue("is_driving" !in contractObj)
     }
+
+    @Test
+    fun planCandidatesDecodesThroughAnchorAvoidsAndBuildRankRequestSerializesThem() {
+        val raw = """
+            {
+              "plan_request_id": "p1",
+              "distance_class": "short",
+              "candidates": [
+                {
+                  "candidate_id": "c2",
+                  "label": "through_anchor",
+                  "priority": "comparison",
+                  "engine_alternates": 0,
+                  "avoid": { "edge_in": "9007199254740993", "edge_out": "9007199254740994" }
+                },
+                {
+                  "candidate_id": "c3",
+                  "label": "costing_variant",
+                  "priority": "comparison",
+                  "engine_alternates": 0,
+                  "costing_variant": "prefer_trunk"
+                }
+              ],
+              "planner_cmds": [],
+              "next_wake_mono_ms": null,
+              "log": []
+            }
+        """.trimIndent()
+        val parsed = WireCodec.decodePlanCandidatesOutput(Json.parseToJsonElement(raw))
+        assertEquals(
+            mapOf("c2" to AvoidTransition("9007199254740993", "9007199254740994")),
+            parsed.throughAnchorAvoids,
+        )
+
+        val rankBytes = WireCodec.buildRankRequest(
+            factsJsonList = listOf("""{"candidate_id":"c2"}""".toByteArray()),
+            throughAnchorAvoids = parsed.throughAnchorAvoids,
+        )
+        val rankObj = Json.parseToJsonElement(String(rankBytes, Charsets.UTF_8)).jsonObject
+        val avoidObj = rankObj["through_anchor_avoids"]!!.jsonObject["c2"]!!.jsonObject
+        assertEquals("9007199254740993", avoidObj["edge_in"]!!.jsonPrimitive.content)
+        assertEquals("9007199254740994", avoidObj["edge_out"]!!.jsonPrimitive.content)
+
+        // When empty, through_anchor_avoids is omitted
+        val plainRankBytes = WireCodec.buildRankRequest(factsJsonList = emptyList())
+        val plainRankObj = Json.parseToJsonElement(String(plainRankBytes, Charsets.UTF_8)).jsonObject
+        assertTrue("through_anchor_avoids" !in plainRankObj)
+    }
 }

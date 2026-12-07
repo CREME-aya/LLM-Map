@@ -78,6 +78,15 @@ pub struct PlanBudget {
     pub deadline_ms: u64,
 }
 
+/// Directed edge transition to avoid in a `through_anchor` search (03 §3.1).
+/// Both edge IDs are serialized as `U64Str` decimal strings on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AvoidTransition {
+    pub edge_in: U64Str,
+    pub edge_out: U64Str,
+}
+
 /// One search request produced by `Session::plan_candidates` (03 §2 `CandidatePlanner`:
 /// ordered `CandidateRequest[]`, labels per 03 §3.1). Kotlin turns it into a Valhalla
 /// request when a `start{candidate_id}` for it arrives.
@@ -96,6 +105,10 @@ pub struct CandidateRequest {
     /// `costing_variant` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub costing_variant: Option<CostingVariant>,
+    /// `through_anchor` only (03 §3.1): directed transition `(edge_in, edge_out)` on the
+    /// baseline route to avoid (`edge_*` are `U64Str`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avoid: Option<AvoidTransition>,
 }
 
 /// 03 §2 labels. `engine_alternate` is not a separate request: it comes back from the
@@ -119,9 +132,15 @@ pub enum CostingVariant {
     ServicePenalty,
 }
 
-/// Input of `dc_plan_candidates(s, req)` (team decision 2026-11-25):
-/// `{now_mono_ms, eta_estimate_s?, snapshot}`. `eta_estimate_s` is the pre-search ETA
-/// estimate that fixes the plan's distance class (absent → long).
+/// Input of `dc_plan_candidates(s, req)` (02 §2.1 #5, 03 §3.1):
+/// `{now_mono_ms, eta_estimate_s?, snapshot, baseline_facts?, user_requested_comparison?,
+/// detour_policy?, max_detour_ratio_permille?}`.
+/// - Stage 1 (`baseline_facts` absent): fixes the plan's distance class from `eta_estimate_s`
+///   (`< 1800` → `short`, else `long`) and queues `baseline` (`c1`).
+/// - Stage 2 (`baseline_facts` present for the active `plan_request_id`): evaluates the 3
+///   additional-search conditions of 03 §3.1 (`through_anchor` → `costing_variant`, capped at
+///   5 requests / 7 accepted candidates and comparison budget).
+///
 /// TODO(schema-v1): no schema file yet; unknown fields are rejected.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +149,28 @@ pub struct PlanCandidatesRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_estimate_s: Option<u64>,
     pub snapshot: TripPlanSnapshot,
+    /// Stage-2 follow-up (03 §3.1): `CandidateFacts` returned by the baseline call
+    /// (`baseline` and any `engine_alternate`s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_facts: Option<Vec<crate::facts::CandidateFacts>>,
+    /// 03 §3.1 condition 3: user explicitly requested comparison (e.g., "ほかの道も見る").
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub user_requested_comparison: bool,
+    /// Optional detour cap policy used for the diversity check (`< 2` candidates within detour
+    /// cap). Defaults to 07 §1 initial values (`DetourPolicyConfig::default()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detour_policy: Option<crate::rank::DetourPolicyConfig>,
+    /// Optional L2 `profile_weights.max_detour_ratio_permille` (`1000..=1350`, only tightens).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::rank::opt_ratio_permille_u64"
+    )]
+    pub max_detour_ratio_permille: Option<u64>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Result of `Session::plan_candidates` (shape: team decision 2026-11-25, plus the wake

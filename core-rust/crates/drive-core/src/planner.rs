@@ -58,11 +58,12 @@
 //!   avoid-chip search leaves the status unchanged and is only logged, and no new avoid
 //!   chip can start until the slot is freed.
 
+use contracts::plan::{AvoidTransition, CandidateLabel, CandidateRequest, CostingVariant};
 use contracts::tick::{
     DistanceClass, Fix, LogEvent, PlannerCmd, RankReason, SearchOutcome, SearchPriority, UiCmd,
 };
 use contracts::{RouteKey, U64Str};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchReq {
@@ -157,12 +158,43 @@ pub struct Plan {
     pub facts_refs: Vec<String>,
     /// Candidate searches of this plan that returned `ok`, in request order.
     pub ok_searches: Vec<PlanOkSearch>,
+    /// True after Stage 1 started a plan with `max_requests > 1`, until Stage 2
+    /// `dc_plan_candidates(baseline_facts: Some(...))` evaluates the 03 §3.1 additional-search
+    /// conditions (or the baseline fails / budget expires). While true, baseline returning
+    /// `ok` does not emit `rank` yet.
+    pub awaiting_additional_decision: bool,
+    /// Total candidate requests issued in this plan so far (capped at `max_requests` <= 5).
+    pub requests_issued: usize,
+    /// Next numeric suffix for `candidate_id` (`"c1"` is baseline, so `2` after Stage 1).
+    pub next_candidate_seq: u32,
+    /// Accepted candidates returned by the baseline call (baseline + engine_alternates).
+    pub baseline_accepted_count: usize,
+    /// Accepted non-baseline candidate searches completed in this plan.
+    pub additional_ok_count: usize,
+    /// `through_anchor` transitions already issued in this plan.
+    pub issued_avoids: Vec<AvoidTransition>,
+    /// `costing_variant`s already issued in this plan.
+    pub issued_variants: Vec<CostingVariant>,
+    /// Map of `candidate_id -> AvoidTransition` for every `through_anchor` issued in this plan.
+    pub candidate_avoids: BTreeMap<String, AvoidTransition>,
+    /// Whether the user requested comparison on Stage 1 (carried into Stage 2).
+    pub user_requested_comparison: bool,
     /// Flag 1 ("新しい探索を始めない"): set once `rank` was emitted (or the plan was
-    /// superseded): nothing more starts.
+    /// superseded): nothing more starts (unless reopened by explicit user comparison while
+    /// `commit_state == Open`).
     pub searches_closed: bool,
     /// Flag 2 ("commit を受け付けない"): closed when a new plan starts, when one of this
     /// plan's candidates is committed, or when the vehicle starts moving.
     pub commit_state: PlanCommitState,
+}
+
+impl Plan {
+    /// Total accepted candidates counted in this plan (baseline + engine_alternates +
+    /// completed additional searches), capped at 7 by 03 §3.1.
+    pub fn total_accepted_candidates(&self) -> usize {
+        self.baseline_accepted_count
+            .saturating_add(self.additional_ok_count)
+    }
 }
 
 /// A queued candidate search of a plan.
@@ -397,8 +429,92 @@ impl SearchPlanner {
         searches: Vec<PlanSearch>,
         fx: &mut Effects,
     ) -> DistanceClass {
-        if let Some(p) = &self.plan {
+        self.begin_plan_inner(
+            now,
+            plan_request_id,
+            eta_estimate_s,
+            route_key,
+            searches,
+            false,
+            false,
+            fx,
+        )
+    }
+
+    /// Stage-1 plan start (03 §3.1): fixes `distance_class`, queues `baseline` (`c1`), and
+    /// marks `awaiting_additional_decision` when `max_requests > 1` so baseline completion
+    /// waits for Stage-2 `dc_plan_candidates(baseline_facts: Some(...))`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_plan_stage1(
+        &mut self,
+        now: u64,
+        plan_request_id: &str,
+        eta_estimate_s: Option<u64>,
+        route_key: RouteKey,
+        baseline: PlanSearch,
+        max_requests: u32,
+        user_requested_comparison: bool,
+        fx: &mut Effects,
+    ) -> DistanceClass {
+        self.begin_plan_inner(
+            now,
+            plan_request_id,
+            eta_estimate_s,
+            Some(route_key),
+            vec![baseline],
+            max_requests > 1,
+            user_requested_comparison,
+            fx,
+        )
+    }
+
+    /// Starts a fresh plan without queuing baseline (used when Stage-2 `baseline_facts` arrive
+    /// for a new `plan_request_id` directly), marking baseline (`c1`) as already issued.
+    pub fn begin_plan_for_additional(
+        &mut self,
+        now: u64,
+        plan_request_id: &str,
+        eta_estimate_s: Option<u64>,
+        route_key: RouteKey,
+        user_requested_comparison: bool,
+        fx: &mut Effects,
+    ) -> DistanceClass {
+        let dc = self.begin_plan_inner(
+            now,
+            plan_request_id,
+            eta_estimate_s,
+            Some(route_key),
+            Vec::new(),
+            false,
+            user_requested_comparison,
+            fx,
+        );
+        if let Some(p) = self.plan.as_mut() {
+            if p.plan_request_id == plan_request_id && p.requests_issued == 0 {
+                p.requests_issued = 1;
+                p.next_candidate_seq = 2;
+            }
+        }
+        dc
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_plan_inner(
+        &mut self,
+        now: u64,
+        plan_request_id: &str,
+        eta_estimate_s: Option<u64>,
+        route_key: Option<RouteKey>,
+        searches: Vec<PlanSearch>,
+        awaiting_additional_decision: bool,
+        user_requested_comparison: bool,
+        fx: &mut Effects,
+    ) -> DistanceClass {
+        if let Some(p) = self.plan.as_mut() {
             if p.plan_request_id == plan_request_id {
+                if !p.searches_closed && user_requested_comparison {
+                    p.user_requested_comparison = true;
+                }
                 return p.distance_class;
             }
             if !p.searches_closed {
@@ -419,6 +535,10 @@ impl SearchPlanner {
             )),
         );
         let head = searches.first().map(|s| s.priority);
+        let requests_issued = searches.len();
+        let next_candidate_seq = u32::try_from(requests_issued)
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
         let trip_revision = route_key.as_ref().map(|k| k.trip_revision);
         self.plan = Some(Plan {
             plan_request_id: plan_request_id.to_owned(),
@@ -429,6 +549,15 @@ impl SearchPlanner {
             queue: searches.into(),
             facts_refs: Vec::new(),
             ok_searches: Vec::new(),
+            awaiting_additional_decision,
+            requests_issued,
+            next_candidate_seq,
+            baseline_accepted_count: 0,
+            additional_ok_count: 0,
+            issued_avoids: Vec::new(),
+            issued_variants: Vec::new(),
+            candidate_avoids: BTreeMap::new(),
+            user_requested_comparison,
             searches_closed: false,
             commit_state: PlanCommitState::Open,
         });
@@ -436,6 +565,137 @@ impl SearchPlanner {
             self.preempt_or_start(now, priority, fx);
         }
         distance_class
+    }
+
+    fn slot_belongs_to_plan(&self, plan_request_id: &str) -> bool {
+        match &self.slot {
+            Slot::Idle => false,
+            Slot::Running { req }
+            | Slot::CancelRequested { req }
+            | Slot::EngineStuck { req, .. } => {
+                req.plan_request_id.as_deref() == Some(plan_request_id)
+            }
+        }
+    }
+
+    /// Stage-2 follow-up on the current plan (03 §3.1): enqueues additional `through_anchor`
+    /// and/or `costing_variant` searches decided from baseline facts, or emits `rank{all_done}`
+    /// if none are needed and baseline has already finished. Also supports reopening a closed
+    /// plan (`commit_state == Open`) when the user explicitly requests comparison ("ほかの道も見る").
+    pub fn apply_additional_plan_searches(
+        &mut self,
+        now: u64,
+        plan_request_id: &str,
+        candidates: Vec<CandidateRequest>,
+        accepted_initial_count: usize,
+        user_requested_comparison: bool,
+        fx: &mut Effects,
+    ) -> Vec<CandidateRequest> {
+        let Some(plan_matches) = self
+            .plan
+            .as_ref()
+            .map(|p| p.plan_request_id == plan_request_id)
+        else {
+            return Vec::new();
+        };
+        if !plan_matches {
+            return Vec::new();
+        }
+
+        // If the plan is still active and its comparison budget has already expired, finish
+        // immediately with `budget_expired` instead of starting additional searches (03 §3.1).
+        if let Some(budget) = self.comparison_deadline() {
+            if now >= budget {
+                let detail = format!("plan_request_id={plan_request_id}");
+                log(fx, now, "comparison_budget_expired", None, Some(detail));
+                self.rank(now, RankReason::BudgetExpired, fx);
+                return Vec::new();
+            }
+        }
+
+        let (was_closed, can_reopen) = {
+            let p = self.plan.as_ref().expect("checked");
+            (
+                p.searches_closed,
+                p.searches_closed
+                    && p.commit_state == PlanCommitState::Open
+                    && user_requested_comparison,
+            )
+        };
+        if was_closed && !can_reopen {
+            return Vec::new();
+        }
+        if can_reopen && candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut ta_count = 0usize;
+        let mut cv_count = 0usize;
+        {
+            let plan = self.plan.as_mut().expect("checked");
+            if can_reopen {
+                plan.searches_closed = false;
+                plan.started_at_mono_ms = now;
+            }
+            plan.awaiting_additional_decision = false;
+            plan.baseline_accepted_count = plan.baseline_accepted_count.max(accepted_initial_count);
+            plan.user_requested_comparison |= user_requested_comparison;
+
+            for c in &candidates {
+                plan.requests_issued = plan.requests_issued.saturating_add(1);
+                plan.next_candidate_seq = plan.next_candidate_seq.saturating_add(1);
+                match c.label {
+                    CandidateLabel::ThroughAnchor => ta_count += 1,
+                    CandidateLabel::CostingVariant => cv_count += 1,
+                    CandidateLabel::Baseline => {}
+                }
+                if let Some(avoid) = c.avoid {
+                    if !plan.issued_avoids.contains(&avoid) {
+                        plan.issued_avoids.push(avoid);
+                    }
+                    plan.candidate_avoids.insert(c.candidate_id.clone(), avoid);
+                }
+                if let Some(variant) = c.costing_variant {
+                    if !plan.issued_variants.contains(&variant) {
+                        plan.issued_variants.push(variant);
+                    }
+                }
+                plan.queue.push_back(PlanSearch {
+                    candidate_id: c.candidate_id.clone(),
+                    priority: c.priority,
+                });
+            }
+        }
+
+        let detail = format!(
+            "plan_request_id={plan_request_id} through_anchor={ta_count} costing_variant={cv_count}"
+        );
+        log(
+            fx,
+            now,
+            if can_reopen {
+                "plan_comparison_reopened"
+            } else {
+                "plan_additional_decided"
+            },
+            None,
+            Some(detail),
+        );
+
+        let head = self
+            .plan
+            .as_ref()
+            .and_then(|p| p.queue.front())
+            .map(|s| s.priority);
+        match head {
+            Some(priority) => self.preempt_or_start(now, priority, fx),
+            None => {
+                if !self.slot_belongs_to_plan(plan_request_id) {
+                    self.rank(now, RankReason::AllDone, fx);
+                }
+            }
+        }
+        candidates
     }
 
     /// Closes the plan's search phase ("新しい探索を始めない"): drops queued searches and
@@ -446,6 +706,7 @@ impl SearchPlanner {
             return;
         };
         plan.searches_closed = true;
+        plan.awaiting_additional_decision = false;
         for s in plan.queue.drain(..) {
             log(
                 fx,
@@ -521,6 +782,15 @@ impl SearchPlanner {
                 queue: VecDeque::new(),
                 facts_refs: vec![entry.facts_ref.clone()],
                 ok_searches: vec![entry],
+                awaiting_additional_decision: false,
+                requests_issued: 1,
+                next_candidate_seq: 2,
+                baseline_accepted_count: 1,
+                additional_ok_count: 0,
+                issued_avoids: Vec::new(),
+                issued_variants: Vec::new(),
+                candidate_avoids: BTreeMap::new(),
+                user_requested_comparison: false,
                 searches_closed: true,
                 commit_state: PlanCommitState::Open,
             });
@@ -927,10 +1197,20 @@ impl SearchPlanner {
                             candidate_id: req.candidate_id.clone().unwrap_or_default(),
                             facts_ref: f.to_owned(),
                         });
+                        if req.candidate_id.as_deref() != Some("c1") {
+                            plan.additional_ok_count = plan.additional_ok_count.saturating_add(1);
+                        }
                         log(fx, at, "candidate_collected", Some(req_id), None);
                     }
                     // TODO(abi-v1): an ok without facts_ref is not specified; not ranked.
-                    None => log(fx, at, "candidate_without_facts", Some(req_id), None),
+                    None => {
+                        if plan.awaiting_additional_decision
+                            && req.candidate_id.as_deref() == Some("c1")
+                        {
+                            plan.awaiting_additional_decision = false;
+                        }
+                        log(fx, at, "candidate_without_facts", Some(req_id), None);
+                    }
                 }
             }
             SearchOutcome::Ok if Some(route_key) != current_route_key => {
@@ -997,16 +1277,32 @@ impl SearchPlanner {
                 log(fx, at, "override_result_ready", Some(req_id), None)
             }
             SearchOutcome::Ok => log(fx, at, "search_result_unused", Some(req_id), None),
-            other => log(
-                fx,
-                at,
-                "search_ended",
-                Some(req_id),
-                Some(format!("{other:?}").to_lowercase()),
-            ),
+            other => {
+                if in_active_plan {
+                    if let Some(plan) = self.plan.as_mut() {
+                        if plan.awaiting_additional_decision
+                            && req.candidate_id.as_deref() == Some("c1")
+                        {
+                            plan.awaiting_additional_decision = false;
+                        }
+                    }
+                }
+                log(
+                    fx,
+                    at,
+                    "search_ended",
+                    Some(req_id),
+                    Some(format!("{other:?}").to_lowercase()),
+                )
+            }
         }
         self.slot = Slot::Idle;
-        if in_active_plan && self.plan.as_ref().is_some_and(|p| p.queue.is_empty()) {
+        if in_active_plan
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|p| !p.awaiting_additional_decision && p.queue.is_empty())
+        {
             self.rank(at, RankReason::AllDone, fx);
         }
         self.start_next(at, fx);
