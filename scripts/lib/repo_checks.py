@@ -71,7 +71,7 @@ def check_json_files(root: Path) -> tuple[int, list[str]]:
     checked = 0
     errors: list[str] = []
     for path in walk_repo_files(root):
-        if path.suffix.lower() != ".json":
+        if path.suffix.lower() not in {".json", ".ipynb"}:
             continue
         checked += 1
         try:

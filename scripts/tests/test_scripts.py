@@ -137,11 +137,14 @@ class TestRepoChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "valid.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+            (root / "valid.ipynb").write_text(json.dumps({"nbformat": 4, "cells": []}), encoding="utf-8")
             (root / "broken.json").write_text("{not-json", encoding="utf-8")
+            (root / "broken.ipynb").write_text("{broken-notebook", encoding="utf-8")
             checked, errors = repo_checks.check_json_files(root)
-            self.assertEqual(checked, 2)
-            self.assertEqual(len(errors), 1)
-            self.assertIn("broken.json", errors[0])
+            self.assertEqual(checked, 4)
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("broken.json" in e for e in errors))
+            self.assertTrue(any("broken.ipynb" in e for e in errors))
 
     def test_markdown_link_checker_catches_broken_and_ignores_code_fence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
