@@ -10,8 +10,11 @@
 #![deny(clippy::float_arithmetic, clippy::cast_precision_loss)]
 
 use crate::geo::{lerp_u64, LocalFrame};
-use contracts::horizon::Maneuver;
-use contracts::route::{HistoryPoi, RouteBundle, K_Q16_MAX};
+use contracts::horizon::{Arrow, Maneuver};
+use contracts::route::{
+    HistoryPoi, RouteBundle, EDGE_FLAGS_KNOWN_MASK, EDGE_FLAG_MOTORWAY, EDGE_FLAG_RESIDENTIAL,
+    K_Q16_MAX,
+};
 use contracts::tick::BEARING_CDEG_FULL;
 use contracts::RouteKey;
 use std::collections::BTreeMap;
@@ -77,6 +80,7 @@ pub struct Seg {
 struct EdgeSpan {
     /// Directed edge id (`legs[].edges[].edge_id`).
     edge_id: u64,
+    leg_index: u32,
     along_start: u32,
     along_end: u32,
     flags: u32,
@@ -251,8 +255,12 @@ impl LoadedRoute {
                 if e.cum_time_ms < prev_time {
                     return Err(at("cum_time_ms decreases"));
                 }
+                if e.flags & !EDGE_FLAGS_KNOWN_MASK != 0 {
+                    return Err(at("unknown edge flags bit (>= 32)"));
+                }
                 edges.push(EdgeSpan {
                     edge_id: e.edge_id.0,
+                    leg_index: leg.leg_index,
                     along_start: (route_along + u64::from(a0)) as u32,
                     along_end: (route_along + u64::from(a1)) as u32,
                     flags: e.flags,
@@ -265,8 +273,10 @@ impl LoadedRoute {
             if next_from != last_shape {
                 return Err(at("edges do not reach the last shape point"));
             }
+            let is_last_leg = li + 1 == b.legs.len();
             for (mi, m) in leg.maneuvers.iter().enumerate() {
                 let at = |s: &str| format!("legs[{li}].maneuvers[{mi}]: {s}");
+                let is_last_in_leg = mi + 1 == leg.maneuvers.len();
                 if m.id.route_key != b.route_key {
                     return Err(at("id.route_key != bundle route_key"));
                 }
@@ -285,9 +295,33 @@ impl LoadedRoute {
                 if along < lo || along > hi {
                     return Err(at("anchor.along_route_cm not on its shape segment"));
                 }
+                if let Some(exit_num) = m.roundabout_exit_number {
+                    if exit_num == 0 || m.arrow != Arrow::Roundabout {
+                        return Err(at("invalid roundabout_exit_number"));
+                    }
+                }
+                if m.via {
+                    if m.arrow != Arrow::Arrive {
+                        return Err(at("via=true requires arrow=arrive"));
+                    }
+                    if is_last_leg {
+                        return Err(at("via=true is not allowed on the last leg (destination)"));
+                    }
+                    if !is_last_in_leg {
+                        return Err(at("via=true is only allowed on the last maneuver of a leg"));
+                    }
+                }
+                if m.arrow == Arrow::Arrive {
+                    if !is_last_in_leg {
+                        return Err(at("arrive maneuver must be the last maneuver of its leg"));
+                    }
+                    if !is_last_leg && !m.via {
+                        return Err(at("arrive maneuver on a non-final leg must have via=true"));
+                    }
+                }
                 if let Some(exit) = m.roundabout_leave_anchor {
                     let idx = exit.leg_shape_index as usize;
-                    if !matches!(m.arrow, contracts::horizon::Arrow::Roundabout { .. })
+                    if m.arrow != Arrow::Roundabout
                         || exit.leg_index != leg.leg_index
                         || idx > last_shape as usize
                         || exit.along_route_cm < m.anchor.along_route_cm
@@ -390,7 +424,16 @@ impl LoadedRoute {
         let edge = self.edges.partition_point(|e| e.along_end < along);
         self.edges
             .get(edge)
-            .is_some_and(|e| e.flags & contracts::route::EDGE_FLAG_MOTORWAY != 0)
+            .is_some_and(|e| e.flags & EDGE_FLAG_MOTORWAY != 0)
+    }
+
+    /// True when the edge departed onto after `along` within `leg_index` carries
+    /// `EDGE_FLAG_RESIDENTIAL` (`16`, 04 §2.2 / §2.3).
+    pub(crate) fn residential_departure(&self, along: u32, leg_index: u32) -> bool {
+        let edge = self.edges.partition_point(|e| e.along_end <= along);
+        self.edges
+            .get(edge)
+            .is_some_and(|e| e.leg_index == leg_index && e.flags & EDGE_FLAG_RESIDENTIAL != 0)
     }
 
     fn index_groups(&mut self) {

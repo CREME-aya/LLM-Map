@@ -67,6 +67,8 @@ fn plain_maneuver(
         approach_width_mm: ev("confirmed", json!(7000)),
         departure_width_mm: ev("confirmed", json!(7000)),
         roundabout_leave_anchor: None,
+        roundabout_exit_number: None,
+        via: false,
         advisory_flags: vec![],
     }
 }
@@ -1727,4 +1729,126 @@ fn p3_stop_and_cxl_dictionaries_match_expected_codes_json() {
         rust_always_cxl, schema_always_cxl,
         "DICT_CXL minus DICT_STOP must match always_cxl_phrases"
     );
+
+    // 4. Item 4 (05 §3.2): exact_matches.YES == DICT_YES ∪ DICT_AVOID_YES (disjoint),
+    //    context_scoped_matches.AVOID_YES.phrases == DICT_AVOID_YES,
+    //    dispatch_rules.general_yes_phrases == DICT_YES.
+    let avoid_yes = &prefilter["context_scoped_matches"]["AVOID_YES"];
+    let schema_avoid_yes: Vec<&str> = avoid_yes["phrases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        avoid::DICT_AVOID_YES,
+        schema_avoid_yes.as_slice(),
+        "avoid::DICT_AVOID_YES must match schema/slm/expected_codes.json AVOID_YES.phrases"
+    );
+    let schema_general_yes: Vec<&str> = avoid_yes["dispatch_rules"]["general_yes_phrases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        avoid::DICT_YES,
+        schema_general_yes.as_slice(),
+        "avoid::DICT_YES must match schema/slm/expected_codes.json AVOID_YES.dispatch_rules.general_yes_phrases"
+    );
+    for w in avoid::DICT_AVOID_YES {
+        assert!(
+            !avoid::DICT_YES.contains(w),
+            "AVOID_YES phrase {w:?} must not be in general DICT_YES"
+        );
+    }
+    let schema_all_yes: Vec<&str> = prefilter["exact_matches"]["YES"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for w in &schema_all_yes {
+        assert!(
+            avoid::DICT_YES.contains(w) || avoid::DICT_AVOID_YES.contains(w),
+            "exact_matches.YES phrase {w:?} missing from Rust DICT_YES / DICT_AVOID_YES"
+        );
+    }
+    assert_eq!(
+        avoid::DICT_YES.len() + avoid::DICT_AVOID_YES.len(),
+        schema_all_yes.len(),
+        "DICT_YES + DICT_AVOID_YES must partition exact_matches.YES"
+    );
+}
+
+// 27. Item 7 (05 §5.1): 長い trip_id / poi_id でも P3 の utterance_token が 64 文字以下かつ重複しない
+#[test]
+fn p3_utterance_token_stays_within_64_chars_and_unique_for_long_ids() {
+    let long_poi_1 = "poi-".to_owned() + &"a".repeat(80);
+    let long_poi_2 = "poi-".to_owned() + &"b".repeat(80);
+    let mut bundle = straight_route(
+        20,
+        vec![
+            poi(&long_poi_1, 300_000, 10_000, 5_000),
+            poi(&long_poi_2, 1_100_000, 10_000, 5_000),
+        ],
+    );
+    let long_trip = "trip-".to_owned() + &"t".repeat(80);
+    bundle.route_key.trip_id = long_trip.clone();
+    for leg in &mut bundle.legs {
+        for m in &mut leg.maneuvers {
+            m.id.route_key.trip_id = long_trip.clone();
+        }
+    }
+
+    let (mut s, _) = session_with(
+        SessionConfig {
+            fix_stale_ms: 600_000,
+            ..Default::default()
+        },
+        &bundle,
+    );
+    tick(&mut s, 0, None, vec![consent_ev(0, true)]);
+
+    // First POI (300_000 cm): fix at 150_000 cm -> 1.5 km before POI
+    let o1 = tick(&mut s, 1_000, Some(fix_at(1_000, 150_000)), vec![]);
+    let sp1 = speaks_content(&o1);
+    assert_eq!(sp1.len(), 1);
+    let tok1 = sp1[0].0.to_owned();
+    assert!(
+        !tok1.is_empty() && tok1.chars().count() <= 64,
+        "P3 token 1 len={}: {tok1}",
+        tok1.chars().count()
+    );
+    tick(
+        &mut s,
+        2_000,
+        None,
+        vec![
+            Event {
+                at_mono_ms: 2_000,
+                body: EventBody::TtsStarted {
+                    token: tok1.clone(),
+                },
+            },
+            Event {
+                at_mono_ms: 2_000,
+                body: EventBody::TtsDone {
+                    token: tok1.clone(),
+                },
+            },
+        ],
+    );
+
+    // Second POI after 5 min (1_100_000 cm): fix at 950_000 cm
+    let o2 = tick(&mut s, 310_000, Some(fix_at(310_000, 950_000)), vec![]);
+    let sp2 = speaks_content(&o2);
+    assert_eq!(sp2.len(), 1);
+    let tok2 = sp2[0].0.to_owned();
+    assert!(
+        !tok2.is_empty() && tok2.chars().count() <= 64,
+        "P3 token 2 len={}: {tok2}",
+        tok2.chars().count()
+    );
+    assert_ne!(tok1, tok2, "P3 utterance tokens must never be reused");
 }

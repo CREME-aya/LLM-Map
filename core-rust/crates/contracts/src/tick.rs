@@ -143,17 +143,34 @@ impl<'de> serde::de::Visitor<'de> for StrictObject {
     }
 }
 
+/// Maximum length of an opaque `utterance_token` in Unicode characters (05 §5.1).
+pub const UTTERANCE_TOKEN_MAX_LEN: usize = 64;
+
+fn utterance_token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    let len = s.chars().count();
+    if len == 0 || len > UTTERANCE_TOKEN_MAX_LEN {
+        return Err(serde::de::Error::custom(format!(
+            "utterance_token must be 1..={UTTERANCE_TOKEN_MAX_LEN} chars, got {len}"
+        )));
+    }
+    Ok(s)
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EventBody {
-    // TODO(abi-v1): token / utterance_id / tier / reason value types are not specified (strings/u8 provisional).
+    // TODO(abi-v1): utterance_id / tier / reason value types are not specified (strings/u8 provisional).
     TtsStarted {
+        #[serde(deserialize_with = "utterance_token")]
         token: String,
     },
     TtsDone {
+        #[serde(deserialize_with = "utterance_token")]
         token: String,
     },
     TtsStopped {
+        #[serde(deserialize_with = "utterance_token")]
         token: String,
     },
     AsrStarted {
@@ -299,7 +316,7 @@ pub struct TickOutput {
 /// for the plan before searching; for a search outside a plan (reroute / avoid chip), the
 /// class fixed at its start from the valid remaining ETA on the current route (`< 1800 s` →
 /// short; `>= 1800 s`, unknown or invalidated by off-route → long; team decision 2026-11-25).
-/// TODO(abi-v1): tag field name `cmd` is provisional.
+/// Tag field name `cmd` is canonical (05 §5.1, ADR-0008).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlannerCmd {
@@ -437,7 +454,7 @@ impl DistanceClass {
 /// `horizon.status` off_route / rerouting) is NOT repeated here: the horizon is the single
 /// source (04 §1, ADR-0005), returned as `TickOutput.horizon`. The former
 /// `show_checking_route` is abolished (ADR-0008).
-/// TODO(abi-v1): tag field name `ui` is provisional; see core-rust/README.md for the items
+/// Tag field name `ui` is canonical (05 §5.1, ADR-0008); see core-rust/README.md for the items
 /// docs do not define yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "ui", rename_all = "snake_case", deny_unknown_fields)]
@@ -596,7 +613,7 @@ impl<'de> Deserialize<'de> for VoiceParamValue {
 /// crosses the boundary: `speak` carries either `(template_id, params)` for fixed templates
 /// or `content_ref` for P3 history pack entries (`priority: p3` only, enforced at both the
 /// Rust type level and JSON schema / serde level).
-/// TODO(abi-v1): tag field name `voice` is provisional.
+/// Tag field name `voice` is canonical (05 §5.1, ADR-0008).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceCmd {
     /// Start a fixed-template utterance (`template_id` + integer / snake_case enum `params`,
@@ -677,6 +694,7 @@ impl<'de> Deserialize<'de> for VoiceCmd {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct SpeakTemplateWire {
+            #[serde(deserialize_with = "utterance_token")]
             token: String,
             priority: VoicePriority,
             template_id: String,
@@ -685,6 +703,7 @@ impl<'de> Deserialize<'de> for VoiceCmd {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct SpeakContentWire {
+            #[serde(deserialize_with = "utterance_token")]
             token: String,
             priority: VoicePriority,
             content_ref: String,
@@ -692,6 +711,7 @@ impl<'de> Deserialize<'de> for VoiceCmd {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct StopWire {
+            #[serde(deserialize_with = "utterance_token")]
             token: String,
         }
 

@@ -43,16 +43,14 @@
 //!   consent). "経路を確認中" is shown through `horizon.status`, not a UiCmd per result.
 //!   The commit additionally needs the session to be following the vehicle with
 //!   confidence (`CommitGate`: `uncertain` holds the result, `finished` drops it).
-//! - Hold while `uncertain` (04 §3): a committable `reroute` / ad-hoc `explicit_plan` ok
-//!   that returns while the session is `uncertain` (`CommitGate::Hold`) is not
-//!   discarded but held (one at most; a newer committable ok replaces it,
-//!   `discarded_hold_replaced`). Once the session may commit again (status `tracking` /
-//!   `off_route` / `rerouting`), `release_held` issues its `commit` if its start-time
-//!   `route_key` is still the current route (`discarded_stale_route_key` otherwise). After
-//!   `commit_hold_ms` (10 s, provisional) it is dropped as `discarded_hold_expired`.
-//!   TODO(04 §3 / Gate 7): the hold limit and whether an expired hold restarts the reroute
-//!   are undecided; nothing is restarted here (a still-confirmed off-route requests a
-//!   new reroute on the next fix, as before).
+//! - Hold while `uncertain` (04 §3, 07 §1): a committable `reroute` / ad-hoc `explicit_plan`
+//!   ok that returns while the session is `uncertain` (`CommitGate::Hold`) is not discarded
+//!   but held (one at most; a newer committable ok replaces it, `discarded_hold_replaced`).
+//!   Once the session may commit again (status `tracking` / `off_route` / `rerouting`),
+//!   `release_held` issues its `commit` if its start-time `route_key` is still the current
+//!   route (`discarded_stale_route_key` otherwise). After `commit_hold_ms` (10 s provisional,
+//!   04 §3 / 07 §1) it is dropped as `discarded_hold_expired`; if the vehicle is still
+//!   confirmed off-route, a normal off-route reroute is requested.
 //! - `engine_stuck` emits no UiCmd (docs 03 §3.1, `show_checking_route` is abolished): a
 //!   stuck reroute keeps `horizon.status = rerouting` (the slot stays occupied); a stuck
 //!   avoid-chip search leaves the status unchanged and is only logged, and no new avoid
@@ -87,7 +85,7 @@ pub struct SearchLimits {
     pub comparison_budget_short_ms: u64,
     pub comparison_budget_long_ms: u64,
     /// How long a result returned while `uncertain` is held for a later commit
-    /// (04 §3; 10 s, provisional — not in 07 §1).
+    /// (04 §3, 07 §1: 10 s provisional).
     pub commit_hold_ms: u64,
 }
 
@@ -336,6 +334,18 @@ impl SearchPlanner {
         }
     }
 
+    /// Drops a held result once its 10 s hold limit (inclusive) has passed
+    /// (`discarded_hold_expired`, 04 §3 / 07 §1). Called before off-route reroute checks so
+    /// an expired hold never blocks starting a normal reroute on the same tick.
+    pub fn expire_held(&mut self, now: u64, fx: &mut Effects) {
+        if let Some(deadline) = self.hold_deadline() {
+            if now > deadline {
+                let h = self.held.take().expect("deadline implies hold");
+                log(fx, now, "discarded_hold_expired", Some(&h.req_id), None);
+            }
+        }
+    }
+
     /// Called at the end of every tick: drops an expired hold, or issues the held
     /// `commit` once the session may commit again and the route has not changed.
     pub fn release_held(
@@ -345,12 +355,8 @@ impl SearchPlanner {
         current_route_key: Option<&RouteKey>,
         fx: &mut Effects,
     ) {
-        let Some(deadline) = self.hold_deadline() else {
-            return;
-        };
-        if now > deadline {
-            let h = self.held.take().expect("deadline implies hold");
-            log(fx, now, "discarded_hold_expired", Some(&h.req_id), None);
+        self.expire_held(now, fx);
+        if self.held.is_none() {
             return;
         }
         match gate {

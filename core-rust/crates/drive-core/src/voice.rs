@@ -10,11 +10,14 @@
 //!     `eta_range.typical`, with `distance_m` rounded per 04 §4.1.
 //!   - `maneuver_now`: ordinary 8 s / motorway 20 s before anchor, judged by
 //!     `eta_range.earliest` (so arriving earlier than typical does not delay guidance).
-//!   - `arrive`: destination (`Arrow::Arrive`) at the `maneuver_now` timing (no params).
+//!   - `arrive`: waypoint (`via: true` → `params.stop = "via"`) or final destination
+//!     (`params.stop = "destination"`) at the `maneuver_now` timing (no `maneuver_prepare`).
+//!   - Roundabout (`arrow = "roundabout"`): includes `params.exit_number` (integer >= 1) when
+//!     `Maneuver.roundabout_exit_number` is present, omitted when unknown (04 §2.1 #6, 05 §5.1).
 //!   - `route_changed`: immediately after `dc_route_commit` replaces the route, with
 //!     `reason: reroute | avoid | override | undo` and signed `delta_eta_s: i32`.
-//! - Arbitration & revision safety (05 §5, Gate 7):
-//!   - Every P1 utterance token encodes `{route_key (incl. route_revision), event_id, generation}`.
+//! - Arbitration & revision safety (05 §5, 05 §5.1, Gate 7):
+//!   - Every utterance token is an opaque string `<= 64` chars, never reused within a session.
 //!   - P1 preempts active P2/P3 (`Stop` emitted before `Speak`).
 //!   - Active phone calls (`call_state.active`) and lost audio focus
 //!     (`audio_focus_lost`..`audio_focus_gained`) suppress new P2 utterances and `Stop` active P2
@@ -26,7 +29,9 @@
 
 use crate::route::LoadedRoute;
 use contracts::horizon::{Arrow, HorizonStatus, ManeuverHorizon, ManeuverId};
-use contracts::tick::{LogEvent, VoiceCmd, VoiceParamValue, VoicePriority};
+use contracts::tick::{
+    LogEvent, VoiceCmd, VoiceParamValue, VoicePriority, UTTERANCE_TOKEN_MAX_LEN,
+};
 use contracts::RouteKey;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -573,13 +578,30 @@ impl VoiceScheduler {
             // emit `maneuver_now` (or `arrive`) directly.
             self.stop_dispatched_p1(voice_cmds);
             let (template_id, stage, params) = if is_arrive {
-                (TEMPLATE_ARRIVE, "arrive", BTreeMap::new())
+                let mut params = BTreeMap::new();
+                params.insert(
+                    "stop".to_owned(),
+                    VoiceParamValue::enum_str(if first.maneuver.via {
+                        "via"
+                    } else {
+                        "destination"
+                    }),
+                );
+                (TEMPLATE_ARRIVE, "arrive", params)
             } else {
                 let mut params = BTreeMap::new();
                 params.insert(
                     "arrow".to_owned(),
                     VoiceParamValue::enum_str(first.maneuver.arrow.as_str()),
                 );
+                if first.maneuver.arrow == Arrow::Roundabout {
+                    if let Some(exit_num) = first.maneuver.roundabout_exit_number {
+                        params.insert(
+                            "exit_number".to_owned(),
+                            VoiceParamValue::from(u32::from(exit_num)),
+                        );
+                    }
+                }
                 if let Some(sec) = second_in_group {
                     params.insert(
                         "then_arrow".to_owned(),
@@ -624,6 +646,14 @@ impl VoiceScheduler {
                 VoiceParamValue::enum_str(first.maneuver.arrow.as_str()),
             );
             params.insert("distance_m".to_owned(), VoiceParamValue::from(distance_m));
+            if first.maneuver.arrow == Arrow::Roundabout {
+                if let Some(exit_num) = first.maneuver.roundabout_exit_number {
+                    params.insert(
+                        "exit_number".to_owned(),
+                        VoiceParamValue::from(u32::from(exit_num)),
+                    );
+                }
+            }
             if let Some(sec) = second_in_group {
                 params.insert(
                     "then_arrow".to_owned(),
@@ -702,40 +732,65 @@ impl VoiceScheduler {
 
     fn next_maneuver_token(&mut self, id: &ManeuverId, stage: &str) -> String {
         self.generation += 1;
-        format!(
-            "p1:{}:{}:{}:{}:{}:{}:{}",
-            id.route_key.trip_id,
+        let suffix = format!(
+            ":{}:{}:{}:{}:{}:{}",
             id.route_key.trip_revision.0,
             id.route_key.route_revision.0,
             id.leg_index,
             id.ordinal,
             stage,
             self.generation
-        )
+        );
+        let fallback = format!("p1:g{}", self.generation);
+        bounded_token("p1:", &id.route_key.trip_id, &suffix, &fallback)
     }
 
     fn next_route_changed_token(&mut self, key: &RouteKey, reason: RouteChangeReason) -> String {
         self.generation += 1;
-        format!(
-            "p1:{}:{}:{}:route_changed:{}:{}",
-            key.trip_id,
+        let suffix = format!(
+            ":{}:{}:route_changed:{}:{}",
             key.trip_revision.0,
             key.route_revision.0,
             reason.as_str(),
             self.generation
-        )
+        );
+        let fallback = format!("p1:rc:{}", self.generation);
+        bounded_token("p1:", &key.trip_id, &suffix, &fallback)
     }
 
     fn next_p2_token(&mut self, key: Option<&RouteKey>, template_id: &str) -> String {
         self.generation += 1;
+        let fallback = format!("p2:g{}", self.generation);
         match key {
-            Some(rk) => format!(
-                "p2:{}:{}:{}:{}",
-                rk.trip_id, rk.route_revision.0, template_id, self.generation
-            ),
-            None => format!("p2:0:0:{template_id}:{}", self.generation),
+            Some(rk) => {
+                let suffix = format!(
+                    ":{}:{}:{}",
+                    rk.route_revision.0, template_id, self.generation
+                );
+                bounded_token("p2:", &rk.trip_id, &suffix, &fallback)
+            }
+            None => {
+                let suffix = format!(":{}", self.generation);
+                bounded_token("p2:0:0:", template_id, &suffix, &fallback)
+            }
         }
     }
+}
+
+/// Ensures an opaque utterance token stays within `UTTERANCE_TOKEN_MAX_LEN` (64 chars, 05 §5.1)
+/// while keeping the monotonic generation suffix intact so tokens are never reused in a session.
+fn bounded_token(prefix: &str, mid: &str, suffix: &str, fallback: &str) -> String {
+    let full_len = prefix.chars().count() + mid.chars().count() + suffix.chars().count();
+    if full_len <= UTTERANCE_TOKEN_MAX_LEN {
+        return format!("{prefix}{mid}{suffix}");
+    }
+    let fixed_len = prefix.chars().count() + suffix.chars().count();
+    if fixed_len <= UTTERANCE_TOKEN_MAX_LEN {
+        let keep = UTTERANCE_TOKEN_MAX_LEN - fixed_len;
+        let truncated: String = mid.chars().take(keep).collect();
+        return format!("{prefix}{truncated}{suffix}");
+    }
+    fallback.chars().take(UTTERANCE_TOKEN_MAX_LEN).collect()
 }
 
 fn remove_unsent_speak(pending_voice: &mut Vec<VoiceCmd>, token: &str) {

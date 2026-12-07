@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://slm-map.invalid/schema/maneuver-horizon.schema.json",
   "title": "ManeuverHorizon (v1 skeleton)",
-  "description": "Single source for UI and voice. Source: docs v1.2 04 §2 — U64Str only for trip_revision / route_revision (RouteKey); MonoMs, frame_seq (team agreement 2026-11-24: stays numeric) and the other u64 values are JSON integers; enum values snake_case; refs{next?,last?}; AvoidOffer{offer_id, summary structured (no text)}. TODO(schema-v1): Flag enum.",
+  "description": "Single source for UI and voice. Source: docs v1.2 04 §2 — U64Str only for trip_revision / route_revision (RouteKey); MonoMs, frame_seq (team agreement 2026-11-24: stays numeric) and the other u64 values are JSON integers; enum values snake_case; refs{next?,last?}; AvoidOffer{offer_id, summary structured (no text)}; Maneuver.advisory_flags empty in Phase 1 (04 §2.3).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -57,7 +57,7 @@
       "$ref": "common.schema.json#/$defs/MonoMs"
     },
     "next_complex_window": {
-      "description": "04 §2 / 05 §6.2: P3 history commentary starts only outside this window; available time = min(next P1 deadline, start) - estimated TTS preparation - 5 s (drive-core horizon::p3_available_ms). Rule (team decision 2026-11-26), only while status = tracking: the window opens at the first unpassed maneuver that crosses oncoming traffic (any right_* class incl. right_protected / right_entry), is a merge, enters a narrow road, or belongs to a group_id of 2+ maneuvers. start_monotonic_ms = its eta_range.earliest - preparation lead (04 §4.1: 30 s, 60 s when the edge approaching it has the motorway flag); end_monotonic_ms = eta_range.latest of the last maneuver of its group (itself when ungrouped) + 5 s. A group is one window. After its last maneuver is passed the window stays until end_monotonic_ms. drive-core always sets end_monotonic_ms (04 §2 keeps it optional).",
+      "description": "04 §2 / §2.2 / 05 §6.2: P3 history commentary starts only outside this window; available time = min(next P1 deadline, start) - estimated TTS preparation - 5 s (drive-core horizon::p3_available_ms). Rule, only while status = tracking: the window opens at the first unpassed maneuver that crosses oncoming traffic (any right_* class incl. right_protected / right_entry), is a merge, enters a narrow road, enters an unknown-width residential road (edges.flags bit 16 with unknown departure width), or belongs to a group_id of 2+ maneuvers. start_monotonic_ms = its eta_range.earliest - preparation lead (04 §4.1: 30 s, 60 s when the edge approaching it has the motorway flag); end_monotonic_ms = eta_range.latest of the last maneuver of its group (itself when ungrouped) + 5 s. A group is one window; consecutive windows within the same leg whose gap (next start - current end) is < 15 s are merged into one window. After its last maneuver is passed the window stays until end_monotonic_ms. drive-core always sets end_monotonic_ms (04 §2 keeps it optional).",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -134,55 +134,32 @@
       }
     },
     "Arrow": {
-      "description": "Roundabout carries optional exit_number. TODO(schema-v1): encoding of tagged Roundabout{exit_number} is provisional.",
-      "oneOf": [
-        {
-          "enum": [
-            "left",
-            "right",
-            "slight_left",
-            "slight_right",
-            "sharp_left",
-            "sharp_right",
-            "u_turn_left",
-            "u_turn_right",
-            "keep_left",
-            "keep_right",
-            "fork_left",
-            "fork_right",
-            "merge_left",
-            "merge_right",
-            "merge",
-            "exit_left",
-            "exit_right",
-            "exit",
-            "ferry_board",
-            "ferry_leave",
-            "straight_decision",
-            "arrive",
-            "generic"
-          ]
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "roundabout"
-          ],
-          "properties": {
-            "roundabout": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "exit_number": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 255
-                }
-              }
-            }
-          }
-        }
+      "description": "Maneuver direction arrow (04 §2 / §2.1 #6). Roundabout is the bare string \"roundabout\"; optional exit number lives in Maneuver.roundabout_exit_number.",
+      "enum": [
+        "left",
+        "right",
+        "slight_left",
+        "slight_right",
+        "sharp_left",
+        "sharp_right",
+        "u_turn_left",
+        "u_turn_right",
+        "keep_left",
+        "keep_right",
+        "fork_left",
+        "fork_right",
+        "merge_left",
+        "merge_right",
+        "merge",
+        "exit_left",
+        "exit_right",
+        "exit",
+        "roundabout",
+        "ferry_board",
+        "ferry_leave",
+        "straight_decision",
+        "arrive",
+        "generic"
       ]
     },
     "Crossing": {
@@ -289,14 +266,54 @@
         "roundabout_leave_anchor": {
           "$ref": "#/$defs/RouteAnchor"
         },
+        "roundabout_exit_number": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 255,
+          "description": "Optional roundabout exit number (>= 1, 04 §2.1 #6). Valid only when arrow is \"roundabout\"; omitted when unknown."
+        },
+        "via": {
+          "const": true,
+          "description": "Waypoint marker (04 §2.1 #5): present (true) only on the last arrow=\"arrive\" maneuver of every leg except the final leg (final destination omits via)."
+        },
         "advisory_flags": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "TODO(schema-v1): Flag enum not defined."
+          "description": "Supplementary UI/voice flags (04 §2.3: left empty in Phase 1; enumerate in 04 §2.3 before adding values)."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "via"
+            ]
+          },
+          "then": {
+            "properties": {
+              "arrow": {
+                "const": "arrive"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "roundabout_exit_number"
+            ]
+          },
+          "then": {
+            "properties": {
+              "arrow": {
+                "const": "roundabout"
+              }
+            }
+          }
+        }
+      ]
     },
     "AvoidOffer": {
       "type": "object",

@@ -124,6 +124,7 @@ pub enum AvoidOfferEvalResult {
     },
 }
 
+/// Decline reasons for `dc_avoid_offer_eval` (04 §2.3, §4.3, 03 §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AvoidDeclineReason {

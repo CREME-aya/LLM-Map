@@ -333,9 +333,23 @@ enum class OverrideReadyStatus(val wireValue: String) {
  * Stamped with `at_mono_ms` when submitted to the inbox.
  */
 sealed interface TickEventPayload {
-    data class TtsStarted(val token: String) : TickEventPayload
-    data class TtsDone(val token: String) : TickEventPayload
-    data class TtsStopped(val token: String) : TickEventPayload
+    data class TtsStarted(val token: String) : TickEventPayload {
+        init {
+            VoiceCmd.requireValidToken(token)
+        }
+    }
+
+    data class TtsDone(val token: String) : TickEventPayload {
+        init {
+            VoiceCmd.requireValidToken(token)
+        }
+    }
+
+    data class TtsStopped(val token: String) : TickEventPayload {
+        init {
+            VoiceCmd.requireValidToken(token)
+        }
+    }
 
     data class AsrStarted(val utteranceId: String) : TickEventPayload
     data class AsrResult(
@@ -402,15 +416,39 @@ sealed interface VoiceCmd {
         val priority: VoicePriority,
         val templateId: String,
         val params: Map<String, JsonPrimitive>,
-    ) : VoiceCmd
+    ) : VoiceCmd {
+        init {
+            requireValidToken(token)
+        }
+    }
 
     data class SpeakContent(
         override val token: String,
         val priority: VoicePriority,
         val contentRef: String,
-    ) : VoiceCmd
+    ) : VoiceCmd {
+        init {
+            requireValidToken(token)
+        }
+    }
 
-    data class Stop(override val token: String) : VoiceCmd
+    data class Stop(override val token: String) : VoiceCmd {
+        init {
+            requireValidToken(token)
+        }
+    }
+
+    companion object {
+        /** Maximum Unicode code-point length of an opaque `utterance_token` (05 §5.1). */
+        const val UTTERANCE_TOKEN_MAX_LEN: Int = 64
+
+        fun requireValidToken(token: String) {
+            val len = token.codePointCount(0, token.length)
+            require(len in 1..UTTERANCE_TOKEN_MAX_LEN) {
+                "utterance_token must be 1..$UTTERANCE_TOKEN_MAX_LEN chars (05 §5.1), got $len"
+            }
+        }
+    }
 }
 
 sealed interface UiCmd {

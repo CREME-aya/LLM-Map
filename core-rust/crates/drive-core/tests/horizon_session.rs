@@ -629,9 +629,8 @@ fn ok_after_arrival_is_not_committed() {
 fn roundabout_exit_still_has_a_p1_deadline_after_entrance_passage() {
     let mut b = main_line();
     let m = &mut b.legs[0].maneuvers[0];
-    m.arrow = Arrow::Roundabout {
-        exit_number: Some(2),
-    };
+    m.arrow = Arrow::Roundabout;
+    m.roundabout_exit_number = Some(2);
     let mut exit = m.anchor;
     exit.leg_shape_index = 17;
     exit.along_route_cm = 175_000;
@@ -679,13 +678,7 @@ fn ordinary_junctions_create_no_refs_but_keep_p1_deadlines() {
         ("keep_left", Arrow::KeepLeft, None),
         ("fork_right", Arrow::ForkRight, None),
         ("straight_decision", Arrow::StraightDecision, None),
-        (
-            "roundabout",
-            Arrow::Roundabout {
-                exit_number: Some(2),
-            },
-            None,
-        ),
+        ("roundabout", Arrow::Roundabout, None),
         (
             "right_no_crossing",
             Arrow::Right,
@@ -735,4 +728,158 @@ fn ordinary_junctions_create_no_refs_but_keep_p1_deadlines() {
         }
         assert!(seen > 0, "{name}");
     }
+}
+
+/// 04 §2.1 #5: passing a via-waypoint (`arrow: "arrive", via: true` at the end of a non-final
+/// leg) does NOT finish the route; only the final destination (`via: false`) sets `finished`.
+/// Also verifies `group_id` never crosses a leg boundary even when turns across legs are
+/// within 120 m / 12 s of each other.
+#[test]
+fn multi_leg_via_does_not_finish_and_group_id_never_crosses_legs() {
+    let multi_json =
+        include_str!("../../../../schema/fixtures/valid/route-bundle.multi-leg-via.json");
+    let b: RouteBundle = serde_json::from_str(multi_json).unwrap();
+    let mut s = Session::new(SessionConfig {
+        fix_stale_ms: 200_000,
+        ..Default::default()
+    });
+    s.record_plan_ok_for_test("p-init", b.route_key.clone());
+    s.route_commit(&RouteCommitRequest {
+        req_id: "p-init".into(),
+        expected_route_key: None,
+        bundle: b.clone(),
+    })
+    .unwrap();
+    let b = as_committed(&s, b);
+
+    // At 50 m on leg 0: upcoming shows leg 0 Left (150 m), leg 0 Arrive(via=true, 300 m),
+    // leg 1 Roundabout (450 m). None are grouped across legs.
+    let h0 = tick(&mut s, 1_000, Some(fix_xy(&b, 1_000, 5_000, 0)))
+        .horizon
+        .unwrap();
+    assert_eq!(h0.status, HorizonStatus::Tracking);
+    assert_eq!(h0.upcoming.len(), 3);
+    assert_eq!(h0.upcoming[0].maneuver.arrow, Arrow::Left);
+    assert_eq!(h0.upcoming[1].maneuver.arrow, Arrow::Arrive);
+    assert!(h0.upcoming[1].maneuver.via);
+    assert_eq!(h0.upcoming[2].maneuver.arrow, Arrow::Roundabout);
+    assert_eq!(h0.upcoming[2].maneuver.roundabout_exit_number, Some(2));
+    assert!(h0.upcoming.iter().all(|e| e.group_id.is_none()));
+
+    // Pass leg 0 via-arrive (2 consecutive fixes >= 30_000 cm): status stays Tracking,
+    // upcoming advances to leg 1 maneuvers!
+    tick(&mut s, 2_000, Some(fix_xy(&b, 2_000, 32_000, 0)));
+    let h1 = tick(&mut s, 3_000, Some(fix_xy(&b, 3_000, 34_000, 0)))
+        .horizon
+        .unwrap();
+    assert_eq!(h1.status, HorizonStatus::Tracking);
+    assert_eq!(h1.upcoming.len(), 2);
+    assert_eq!(h1.upcoming[0].maneuver.id.leg_index, 1);
+    assert_eq!(h1.upcoming[0].maneuver.arrow, Arrow::Roundabout);
+    assert_eq!(h1.upcoming[1].maneuver.id.leg_index, 1);
+    assert_eq!(h1.upcoming[1].maneuver.arrow, Arrow::Arrive);
+    assert!(!h1.upcoming[1].maneuver.via);
+
+    // Pass final destination (60_000 cm): status becomes Finished and upcoming empties.
+    tick(&mut s, 4_000, Some(fix_xy(&b, 4_000, 60_000, 0)));
+    let h_fin = tick(&mut s, 5_000, Some(fix_xy(&b, 5_000, 60_000, 0)))
+        .horizon
+        .unwrap();
+    assert_eq!(h_fin.status, HorizonStatus::Finished);
+    assert!(h_fin.upcoming.is_empty());
+
+    // Directly adjacent branch maneuvers across a leg boundary within 50 m / 500 ms (no arrive
+    // between them): group_id must STILL never cross leg 0 -> leg 1.
+    let mut adjacent: RouteBundle = serde_json::from_str(multi_json).unwrap();
+    adjacent.legs[0].maneuvers.pop(); // remove leg 0 via-arrive so leg 0 ends with Left
+    adjacent.legs[0].maneuvers[0].anchor.leg_shape_index = 1;
+    adjacent.legs[0].maneuvers[0].anchor.along_route_cm = 27_000;
+    adjacent.legs[0].chunks[0].points_cm = vec![[0, 0], [27_000, 0], [30_000, 0]];
+    adjacent.legs[0].chunks[0].seg_along_cm = vec![0, 27_000, 30_000];
+    adjacent.legs[0].edges[0].length_cm = 27_000;
+    adjacent.legs[0].edges[1].length_cm = 3_000;
+    adjacent.legs[1].maneuvers[0].anchor.leg_shape_index = 1;
+    adjacent.legs[1].maneuvers[0].anchor.along_route_cm = 32_000;
+    adjacent.legs[1].chunks[0].points_cm = vec![[0, 0], [2_000, 0], [30_000, 0]];
+    adjacent.legs[1].chunks[0].seg_along_cm = vec![0, 2_000, 30_000];
+    adjacent.legs[1].edges[0].length_cm = 2_000;
+    adjacent.legs[1].edges[1].length_cm = 28_000;
+    // Distance across leg boundary = 32_000 - 27_000 = 5_000 cm (50 m <= 120 m) and <= 12 s!
+    let mut s2 = Session::new(SessionConfig::default());
+    s2.record_plan_ok_for_test("p-init", adjacent.route_key.clone());
+    s2.route_commit(&RouteCommitRequest {
+        req_id: "p-init".into(),
+        expected_route_key: None,
+        bundle: adjacent.clone(),
+    })
+    .unwrap();
+    let h_adj = tick(&mut s2, 1_000, Some(fix_xy(&adjacent, 1_000, 5_000, 0)))
+        .horizon
+        .unwrap();
+    assert_eq!(h_adj.upcoming[0].maneuver.id.leg_index, 0);
+    assert_eq!(h_adj.upcoming[1].maneuver.id.leg_index, 1);
+    assert_eq!(
+        h_adj.upcoming[0].group_id, None,
+        "group_id must not cross leg boundary"
+    );
+    assert_eq!(
+        h_adj.upcoming[1].group_id, None,
+        "group_id must not cross leg boundary"
+    );
+}
+
+/// 04 §3 (Item 8): when a held reroute expires after 10 s (`discarded_hold_expired`), if the
+/// vehicle is still confirmed off-route, a normal off-route reroute `Start` is immediately
+/// requested (including on the exact expiry tick).
+#[test]
+fn expired_hold_starts_normal_reroute_when_off_route() {
+    // Case 1: expiry on wake-up tick (no fix), followed by confirmed off-route fixes -> reroute.
+    let (mut s, b) = committed();
+    // Start tracking, then go confirmed off-route (3 consecutive fixes 500 m off) -> reroute r1.
+    tick(&mut s, 1_000, Some(fix_xy(&b, 1_000, 10_000, 0)));
+    tick(&mut s, 2_000, Some(fix_xy(&b, 2_000, 12_000, 50_000)));
+    tick(&mut s, 3_000, Some(fix_xy(&b, 3_000, 14_000, 50_000)));
+    let o_start = tick(&mut s, 4_000, Some(fix_xy(&b, 4_000, 16_000, 50_000)));
+    assert!(o_start.planner_cmds.iter().any(|c| matches!(
+        c,
+        PlannerCmd::Start {
+            req_id,
+            priority: SearchPriority::Reroute,
+            ..
+        } if req_id == "r1"
+    )));
+    // Briefly match on-route at t=5_000 (clears off_confirmed), then go stale (> 2.5 s) -> Uncertain.
+    tick(&mut s, 5_000, Some(fix_xy(&b, 5_000, 18_000, 0)));
+    assert_eq!(s.horizon_status(8_000), Some(HorizonStatus::Uncertain));
+    // r1 finishes ok while uncertain -> held at 8_000 (expires > 18_000).
+    let o_hold = s.tick(finished("r1", &b.route_key, 8_000));
+    assert!(whats(&o_hold).contains(&"commit_held_uncertain"));
+    assert!(o_hold.planner_cmds.is_empty());
+
+    // Build up 2 off-route fixes right before expiry (still uncertain, not yet confirmed).
+    tick(&mut s, 16_000, Some(fix_xy(&b, 16_000, 20_000, 50_000)));
+    tick(&mut s, 17_000, Some(fix_xy(&b, 17_000, 22_000, 50_000)));
+    assert_eq!(s.horizon_status(17_000), Some(HorizonStatus::Uncertain));
+    assert!(s.planner().held().is_some());
+
+    // On the exact expiry tick (18_001 = 8_000 + 10_000 + 1) the 3rd off-route fix confirms
+    // off-route: hold expires (`discarded_hold_expired`), NOT committed, AND normal reroute r2
+    // starts on the very same tick!
+    let o_exp = tick(&mut s, 18_001, Some(fix_xy(&b, 18_001, 24_000, 50_000)));
+    assert!(whats(&o_exp).contains(&"discarded_hold_expired"));
+    assert!(commit_of(&o_exp).is_empty());
+    assert!(
+        o_exp.planner_cmds.iter().any(|c| matches!(
+            c,
+            PlannerCmd::Start {
+                req_id,
+                priority: SearchPriority::Reroute,
+                fix: Some(_),
+                ..
+            } if req_id == "r2"
+        )),
+        "expected normal reroute r2 after hold expiry, got: {:?}",
+        o_exp.planner_cmds
+    );
+    assert_eq!(s.horizon_status(18_001), Some(HorizonStatus::Rerouting));
 }

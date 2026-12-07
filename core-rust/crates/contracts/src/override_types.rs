@@ -122,14 +122,12 @@ pub enum ValidateOverrideResult {
     /// `CXL` taken as "戻して" of an avoid switch confirmed within 5 s (03 §3.1):
     /// `commit{req_id, route_key: current}` comes with the next `dc_tick` (`req_id` =
     /// `undo-<req_id>`). Before the avoid route was loaded: `cancel_commit{req_id}` instead,
-    /// `req_id` = the consent commit's (docs 836a370).
-    /// TODO(abi-v1): shape provisional (team decision 2026-11-26 did not name it).
+    /// `req_id` = the consent commit's (03 §3.1).
     Undone {
         req_id: String,
     },
     /// L3 `BMK` ("あとで詳しく", 03 §4.1, 05 §6.2): `save_for_later{poi_id, reason: bmk}`
     /// comes with the next `dc_tick`.
-    /// TODO(abi-v1): shape provisional (docs do not name the `ValidateOverrideResult` variant).
     Bookmarked {
         poi_id: String,
     },

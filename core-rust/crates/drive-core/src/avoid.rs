@@ -42,12 +42,12 @@
 //! Disabled by default: "停止遅延を実測するまでは、走行中の回避チップ先読みは無効（既定）"
 //! (04 §4.3 item 6, 03 §3.1); `SessionConfig::avoid_chip_lookahead` turns it on.
 //!
-//! Consent also by the dictionary "はい" (`asr_result{text_class: dict, dict_norm}` in
-//! [`DICT_YES`], only while an offer is on screen; same checks as the tap).
+//! Consent also by dictionary matching (`asr_result{text_class: dict, dict_norm}`; 05 §3.2):
+//! general `YES` phrases ([`DICT_YES`]) confirm whichever single offer is pending, while
+//! [`DICT_AVOID_YES`] ("回避" / "回避して") confirm an active `AvoidOffer` only.
 //!
-//! TODO(04 §4.3): not built yet — the dictionary word "回避" (values not specified),
-//! skipping spots accepted in the pre-departure
-//! comparison (item 4; that state is not passed to Rust), `avoided.narrow_m` (the bundle has no narrow length: 0 for now),
+//! TODO(04 §4.3): not built yet — skipping spots accepted in the pre-departure
+//! comparison (item 5; that state is not passed to Rust), `avoided.narrow_m` (the bundle has no narrow length: 0 for now),
 //! `profile_weights.max_detour_ratio` (03 §5).
 //! (a) only sees `alt_facts.junctions`: a pair the alternative passes but C++ does not list
 //! there is not caught (docs say "the alternative's edge sequence"; `CandidateFacts` has none).
@@ -411,14 +411,23 @@ pub fn avoided(m: &Maneuver) -> Avoided {
     }
 }
 
-/// Dictionary "yes" words that consent to the offer on screen (`asr_result{text_class:
-/// dict, dict_norm}`; Rust's dictionary match, ADR-0007 / 05 §3.2). TODO(05 §3.2): the
-/// dictionary values are not specified; provisional: "はい" only ("回避" of 04 §4.3 item 4
-/// is not accepted yet).
-pub const DICT_YES: &[&str] = &["はい"];
+/// General dictionary "yes" words that consent to whichever single proposal is pending
+/// (`AvoidOffer` or L3 `show_confirm`; `asr_result{text_class: dict, dict_norm}`,
+/// ADR-0007 / 05 §3.2; mirrors `schema/slm/expected_codes.json` `exact_matches.YES` minus
+/// `context_scoped_matches.AVOID_YES`).
+pub const DICT_YES: &[&str] = &["はい", "お願い", "お願いします", "それで", "変更して"];
+
+/// Avoid-chip-only dictionary "yes" words (05 §3.2; mirrors `schema/slm/expected_codes.json`
+/// `context_scoped_matches.AVOID_YES.phrases`): accepted ONLY while an `AvoidOffer` is active;
+/// never confirms L3 `show_confirm` or any other confirmation (`NO_PENDING_TARGET`).
+pub const DICT_AVOID_YES: &[&str] = &["回避", "回避して"];
 
 pub fn is_dict_yes(dict_norm: &str) -> bool {
-    DICT_YES.contains(&dict_norm)
+    DICT_YES.contains(&dict_norm.trim())
+}
+
+pub fn is_dict_avoid_yes(dict_norm: &str) -> bool {
+    DICT_AVOID_YES.contains(&dict_norm.trim())
 }
 
 /// Canonical dictionary phrases for `CXL` (mirrors `schema/slm/expected_codes.json`

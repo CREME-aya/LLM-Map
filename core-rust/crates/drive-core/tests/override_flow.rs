@@ -1987,3 +1987,116 @@ fn intent_contract_profile_applies_l2_weights_max_detour_and_rejects_stale_or_in
         }
     );
 }
+
+/// 05 §3.2 (Item 4): dictionary `"回避"` and `"回避して"` are scoped strictly to an active
+/// `AvoidOffer` and MUST NOT confirm an active L3 override `show_confirm` (`NO_PENDING_TARGET`,
+/// confirmation remains pending until confirmed by a general `YES` phrase such as `"お願いします"`).
+#[test]
+fn dictionary_avoid_yes_is_rejected_for_l3_show_confirm() {
+    let orig = main_line();
+    let mut s = Session::new(SessionConfig {
+        fix_stale_ms: 200_000,
+        ..Default::default()
+    });
+    s.record_plan_ok_for_test("p-init", orig.route_key.clone());
+    let rk = s
+        .route_commit(&RouteCommitRequest {
+            req_id: "p-init".into(),
+            expected_route_key: None,
+            bundle: orig.clone(),
+        })
+        .unwrap()
+        .route_key;
+    let o_init = tick(&mut s, 10_000, Some(fix_x(&orig, 10_000, START_X)), vec![]);
+    let seq = o_init.horizon.unwrap().frame_seq;
+
+    let applied = s
+        .validate_override(ovr_req("OVR rc=H", 10_000, seq, contract_for(&rk)))
+        .unwrap();
+    assert!(matches!(applied, ValidateOverrideResult::Applied { .. }));
+    let o_start = tick(&mut s, 10_100, None, vec![]);
+    let req_id = match &o_start.planner_cmds[..] {
+        [PlannerCmd::Start {
+            req_id,
+            priority: SearchPriority::Override,
+            ..
+        }] => req_id.clone(),
+        other => panic!("expected override start, got {other:?}"),
+    };
+    tick(
+        &mut s,
+        10_500,
+        None,
+        vec![search_finished_ev(10_500, &req_id, &rk)],
+    );
+    let base = make_facts(&rk.graph_version, 600_000, 2);
+    let alt = make_facts(&rk.graph_version, 620_000, 0);
+    assert!(matches!(
+        s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: req_id.clone(),
+            now_mono_ms: 10_600,
+            alt_facts: alt,
+            base_facts: base,
+        }),
+        AvoidOfferEvalResult::OverrideOffered { .. }
+    ));
+    let o_show = tick(&mut s, 10_700, None, vec![]);
+    assert!(o_show
+        .ui_cmds
+        .iter()
+        .any(|c| matches!(c, UiCmd::ShowConfirm { .. })));
+
+    // "回避" and "回避して" must NOT confirm L3 show_confirm -> NO_PENDING_TARGET, no Commit!
+    for (i, phrase) in ["回避", "回避して"].into_iter().enumerate() {
+        let at = 11_000 + i as u64 * 100;
+        let o = tick(
+            &mut s,
+            at,
+            None,
+            vec![json!({
+                "at_mono_ms": at,
+                "kind": "asr_result",
+                "utterance_id": format!("u-avoid-{i}"),
+                "text_class": "dict",
+                "dict_norm": phrase,
+            })],
+        );
+        assert!(
+            o.planner_cmds.is_empty(),
+            "{phrase:?} must NOT commit L3 show_confirm: {:?}",
+            o.planner_cmds
+        );
+        assert!(
+            o.log.iter().any(|l| l.what == "dict_yes_no_target"
+                && l.detail.as_deref() == Some("NO_PENDING_TARGET")),
+            "{phrase:?} must log NO_PENDING_TARGET on L3 show_confirm: {:?}",
+            o.log
+        );
+    }
+
+    // Confirmation is still pending: general YES ("お願いします") confirms and emits Commit!
+    let o_ok = tick(
+        &mut s,
+        11_500,
+        None,
+        vec![json!({
+            "at_mono_ms": 11_500,
+            "kind": "asr_result",
+            "utterance_id": "u-yes",
+            "text_class": "dict",
+            "dict_norm": "お願いします",
+        })],
+    );
+    assert!(
+        o_ok.planner_cmds.iter().any(|c| matches!(
+            c,
+            PlannerCmd::Commit {
+                req_id: r,
+                route_key: k,
+                ..
+            } if *r == req_id && *k == rk
+        )),
+        "general YES phrase must still confirm the pending L3 show_confirm: {:?}",
+        o_ok.planner_cmds
+    );
+}

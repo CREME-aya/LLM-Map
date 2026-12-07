@@ -32,7 +32,7 @@
     },
     "EvidenceKind": { "enum": ["confirmed", "inferred", "unknown"] },
     "Evidence": {
-      "description": "Evidence<T> (04 §2), flattened and tagged by kind: confirmed {value, source_ref, observed_at?} | inferred {value, rule_id, source_refs[]} | unknown {reason}. Each kind takes only its own fields. value type is constrained by the referencing schema. TODO(schema-v1): observed_at type is not defined in 04 §2 (left unconstrained).",
+      "description": "Evidence<T> (04 §2, §2.3), flattened and tagged by kind: confirmed {value, source_ref, observed_at?} | inferred {value, rule_id, source_refs[]} | unknown {reason}. Each kind takes only its own fields. value type is constrained by the referencing schema; observed_at is optional UTC UNIX seconds (UnixS).",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind"],
@@ -40,7 +40,7 @@
         "kind": { "$ref": "#/$defs/EvidenceKind" },
         "value": {},
         "source_ref": { "type": "string" },
-        "observed_at": {},
+        "observed_at": { "$ref": "#/$defs/UnixS" },
         "rule_id": { "type": "string" },
         "source_refs": { "type": "array", "items": { "type": "string" } },
         "reason": { "enum": ["missing", "conflict", "direction_unclear", "version_mismatch"] }
