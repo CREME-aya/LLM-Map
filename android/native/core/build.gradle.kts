@@ -22,6 +22,14 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    val repoRoot = file("../../..").canonicalFile
+    val nativeLibDir = (findProperty("dcCoreLibDir") as String?)
+        ?: System.getenv("DC_CORE_LIB_DIR")
+        ?: File(repoRoot, "core-rust/target/debug").canonicalFile.absolutePath
+    systemProperty("java.library.path", nativeLibDir)
+    systemProperty("dc.core.nativeLibDir", nativeLibDir)
+    systemProperty("dc.core.repoRoot", repoRoot.absolutePath)
+    jvmArgs("-Xcheck:jni")
     testLogging {
         events("passed", "skipped", "failed")
     }
