@@ -19,7 +19,7 @@
 
 use contracts::horizon::{ComplexWindow, HorizonStatus};
 use contracts::route::{HistoryPoi, HistoryVersion, HistoryVersionKind};
-use contracts::tick::{LogEvent, SaveForLaterReason, UiCmd, VoiceCmd};
+use contracts::tick::{LogEvent, SaveForLaterReason, UiCmd, VoiceCmd, UTTERANCE_TOKEN_MAX_LEN};
 use contracts::RouteKey;
 use std::collections::BTreeSet;
 
@@ -628,13 +628,24 @@ impl HistoryScheduler {
         let poi_id = self.entries[pending_idx].poi.poi_id.clone();
 
         self.token_seq += 1;
-        // TODO(05 §5): utterance_token encoding is provisional.
-        let token = match ctx.route_key {
+        // Opaque utterance_token <= 64 chars, never reused within a session (05 §5.1).
+        let full = match ctx.route_key {
             Some(rk) => format!(
                 "p3:{}:{}:{}:{}",
                 rk.trip_id, rk.route_revision.0, poi_id, self.token_seq
             ),
             None => format!("p3:0:{}:{}", poi_id, self.token_seq),
+        };
+        let token = if full.chars().count() <= UTTERANCE_TOKEN_MAX_LEN {
+            full
+        } else {
+            let rev = ctx.route_key.map_or(0, |rk| rk.route_revision.0);
+            let compact = format!("p3:{rev}:{}", self.token_seq);
+            if compact.chars().count() <= UTTERANCE_TOKEN_MAX_LEN {
+                compact
+            } else {
+                format!("p3:g{}", self.token_seq)
+            }
         };
         self.p3_tokens.insert(token.clone());
         self.spoken_pois.insert(poi_id.clone());

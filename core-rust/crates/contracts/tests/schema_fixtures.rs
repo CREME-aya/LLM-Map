@@ -474,7 +474,7 @@ fn rust_mirror_agrees_on_evidence() {
     let observed: Evidence = serde_json::from_value(serde_json::json!(
         {"kind":"confirmed","value":"absent","source_ref":"osm:node/2","observed_at":1764115200}))
     .unwrap();
-    assert_eq!(observed.observed_at, Some(serde_json::json!(1764115200)));
+    assert_eq!(observed.observed_at, Some(1764115200));
     for bad in [
         serde_json::json!({"kind":"unknown","reason":"missing","source_refs":[]}),
         serde_json::json!({"kind":"unknown","reason":"missing","rule_id":"r"}),
@@ -1164,7 +1164,7 @@ mod tick {
             Arrow::ExitLeft,
             Arrow::ExitRight,
             Arrow::Exit,
-            Arrow::Roundabout { exit_number: None },
+            Arrow::Roundabout,
             Arrow::FerryBoard,
             Arrow::FerryLeave,
             Arrow::StraightDecision,

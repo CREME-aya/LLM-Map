@@ -20,7 +20,9 @@
 //! deadlines and window starts (avoid-chip deadline and start condition,
 //! `next_complex_window.start`), `latest` the window end; `typical` is for the emphasis
 //! times and distances shown.
-//! TODO(04 §2.1): a stop within a leg has no marker in the bundle.
+//! Waypoints (04 §2.1 #5) sit at leg boundaries: every non-final leg ends with
+//! `arrow: "arrive"` and `via: true` (the destination omits `via`); `group_id` never crosses
+//! a leg boundary.
 //! Junction kinds (04 §2 `JunctionRef.kind`): `refs` point at difficult junctions only
 //! (03 §4.1 `jp=next` / `jp=last` = 難所). The class comes from `junction::classify`
 //! (names of `CandidateFacts.counts`); only `right_unprotected` becomes a `JunctionRef` /
@@ -31,19 +33,20 @@
 //! `jp=next` / `jp=last`; and a `JunctionRef` deadline without an `AvoidOffer` (only the
 //! avoid-chip decision deadline, 20 s before the branch, is documented).
 //!
-//! `next_complex_window` (team decision 2026-11-26; use: 05 §6.2): only while tracking.
+//! `next_complex_window` (04 §2.2; use: 05 §6.2): only while tracking.
 //! Its first maneuver is the first unpassed maneuver that is a complex trigger
-//! (`junction::is_complex_trigger`: crossing oncoming, merge, narrow entry) or belongs to a
-//! `group_id` of two or more maneuvers. `start` = that maneuver's `eta_range.earliest` −
-//! preparation lead (04 §4.1: 30 s, 60 s when the edge approaching its anchor has the
-//! motorway flag), `end` = `eta_range.latest` of the last maneuver of its group (itself
-//! when ungrouped) + 5 s. A group is one window. Once its last maneuver is passed the
-//! window stays until `end`, then the next one follows.
-//! TODO(04 §2 / 05 §6.2): windows of consecutive triggers in different groups are not
-//! merged; a roundabout's window ends at its entrance anchor's ETA, not at the exit.
+//! (`junction::is_complex_trigger_for`: crossing oncoming, merge, narrow entry, or entering an
+//! unknown-width residential road via `edges.flags` bit 16) or belongs to a `group_id` of two
+//! or more maneuvers. `start` = that maneuver's `eta_range.earliest` − preparation lead
+//! (04 §4.1: 30 s, 60 s when the edge approaching its anchor has the motorway flag),
+//! `end` = `eta_range.latest` of the last maneuver of its group (itself when ungrouped) + 5 s.
+//! A group is one window; consecutive windows within the same leg whose gap (`next.start` −
+//! `current.end`) is `< 15 s` (`COMPLEX_MERGE_GAP_MS`) are merged into one window. Once its
+//! last maneuver is passed the window stays until `end`, then the next one follows.
+//! Note: a roundabout's window ends at its entrance anchor's ETA, not at the exit.
 #![deny(clippy::float_arithmetic, clippy::cast_precision_loss)]
 
-use crate::junction::{classify, is_complex_trigger, JunctionClass};
+use crate::junction::{classify, is_complex_trigger_for, JunctionClass};
 use crate::route::LoadedRoute;
 use contracts::horizon::{
     Arrow, AvoidOffer, ComplexWindow, EtaRange, HorizonEntry, HorizonStatus, JunctionRef, Maneuver,
@@ -60,8 +63,10 @@ const REFS_HISTORY_CAP: usize = 128;
 /// roads, 60 s on motorways).
 pub const COMPLEX_PREP_CITY_MS: u64 = 30_000;
 pub const COMPLEX_PREP_MOTORWAY_MS: u64 = 60_000;
-/// Margin after the last maneuver of a complex window (team decision 2026-11-26).
+/// Margin after the last maneuver of a complex window (04 §2.2: 5 s, provisional).
 pub const COMPLEX_END_MARGIN_MS: u64 = 5_000;
+/// Gap threshold below which consecutive complex windows in the same leg merge (04 §2.2: 15 s).
+pub const COMPLEX_MERGE_GAP_MS: u64 = 15_000;
 /// Safety margin of the P3 available time (05 §6.2: 5 s).
 pub const P3_SAFETY_MARGIN_MS: u64 = 5_000;
 
@@ -108,41 +113,79 @@ pub(crate) fn eta_range(
     factors.range(route.time_at(along_cm).saturating_sub(current))
 }
 
-/// The next complex window ahead of `progress_cm` (see module docs) and the index of its
-/// last maneuver.
-fn complex_window(
+fn is_window_trigger(route: &LoadedRoute, index: usize) -> bool {
+    let m = &route.maneuvers[index];
+    let departing_residential = m.arrow != Arrow::Arrive
+        && route.residential_departure(m.anchor.along_route_cm, m.id.leg_index);
+    route.grouped(index) || is_complex_trigger_for(m, departing_residential)
+}
+
+fn single_trigger_window(
     route: &LoadedRoute,
-    passed_cm: Option<u32>,
-    progress_cm: u32,
+    i: usize,
+    current: u32,
     sampled_at_mono_ms: u64,
     factors: EtaFactors,
-) -> Option<(ComplexWindow, usize)> {
-    let first = unpassed_index(route, passed_cm);
-    let current = route.time_at(progress_cm);
-    let i = (first..route.maneuvers.len())
-        .find(|&i| route.grouped(i) || is_complex_trigger(&route.maneuvers[i]))?;
+) -> (u64, u64, usize) {
     let last = route.group_last(i);
-    let along = |j: usize| route.maneuvers[j].anchor.along_route_cm;
-    let prep = if route.motorway_approach(along(i)) {
+    let along_first = route.maneuvers[i].anchor.along_route_cm;
+    let along_last = route.maneuvers[last].anchor.along_route_cm;
+    let prep = if route.motorway_approach(along_first) {
         COMPLEX_PREP_MOTORWAY_MS
     } else {
         COMPLEX_PREP_CITY_MS
     };
     let start = sampled_at_mono_ms
         .saturating_add(u64::from(
-            eta_range(route, along(i), current, factors).earliest,
+            eta_range(route, along_first, current, factors).earliest,
         ))
         .saturating_sub(prep);
     let end = sampled_at_mono_ms
         .saturating_add(u64::from(
-            eta_range(route, along(last), current, factors).latest,
+            eta_range(route, along_last, current, factors).latest,
         ))
         .saturating_add(COMPLEX_END_MARGIN_MS);
+    (start, end, last)
+}
+
+/// The next complex window ahead of `progress_cm` (04 §2.2): merges consecutive trigger
+/// windows within the same leg when the gap (`next.start - current.end`) is `< 15 s`.
+/// Returns `(window, first_trigger_index, last_trigger_index)`.
+fn complex_window(
+    route: &LoadedRoute,
+    passed_cm: Option<u32>,
+    progress_cm: u32,
+    sampled_at_mono_ms: u64,
+    factors: EtaFactors,
+) -> Option<(ComplexWindow, usize, usize)> {
+    let first = unpassed_index(route, passed_cm);
+    let current = route.time_at(progress_cm);
+    let first_trig = (first..route.maneuvers.len()).find(|&i| is_window_trigger(route, i))?;
+    let leg = route.maneuvers[first_trig].id.leg_index;
+    let (mut start, mut end, mut last) =
+        single_trigger_window(route, first_trig, current, sampled_at_mono_ms, factors);
+    while let Some(next_i) =
+        ((last + 1)..route.maneuvers.len()).find(|&i| is_window_trigger(route, i))
+    {
+        if route.maneuvers[next_i].id.leg_index != leg {
+            break;
+        }
+        let (next_start, next_end, next_last) =
+            single_trigger_window(route, next_i, current, sampled_at_mono_ms, factors);
+        if next_start < end.saturating_add(COMPLEX_MERGE_GAP_MS) {
+            start = start.min(next_start);
+            end = end.max(next_end);
+            last = next_last;
+        } else {
+            break;
+        }
+    }
     Some((
         ComplexWindow {
             start_monotonic_ms: start,
             end_monotonic_ms: Some(end),
         },
+        first_trig,
         last,
     ))
 }
@@ -262,13 +305,12 @@ fn next_ref(
     })
 }
 
-/// `progress_cm` reached the destination: the route end, or an `arrive` maneuver.
+/// `progress_cm` reached the final destination: the route end, or the final non-via `arrive`.
 pub fn arrived(route: &LoadedRoute, progress_cm: u32) -> bool {
     progress_cm >= route.length_cm
-        || route
-            .maneuvers
-            .last()
-            .is_some_and(|m| m.arrow == Arrow::Arrive && progress_cm >= m.anchor.along_route_cm)
+        || route.maneuvers.last().is_some_and(|m| {
+            m.arrow == Arrow::Arrive && !m.via && progress_cm >= m.anchor.along_route_cm
+        })
 }
 
 /// Builds and de-duplicates horizon frames.
@@ -278,9 +320,9 @@ pub struct HorizonFrames {
     passed_cm: Option<u32>,
     previous_sample: Option<u32>,
     last_junction: Option<PassedRef>,
-    /// The complex window last emitted and the index of its last maneuver (kept after that
-    /// maneuver is passed until its `end`).
-    window: Option<(ComplexWindow, usize)>,
+    /// The complex window last emitted and the `(first, last)` maneuver indices it spans
+    /// (kept after `last` is passed until its `end`).
+    window: Option<(ComplexWindow, usize, usize)>,
     /// `window` is the kept one (its last maneuver is passed).
     window_kept: bool,
     /// Last content (frame fields zeroed) and the last tracking `upcoming`.
@@ -399,21 +441,35 @@ impl HorizonFrames {
         now: u64,
     ) -> Option<ComplexWindow> {
         let first = unpassed_index(route, self.passed_cm);
-        if let Some((w, last)) = self.window {
+        let prev = self.window;
+        if let Some((w, _, last)) = prev {
             if last < first && w.end_monotonic_ms.is_some_and(|end| now <= end) {
                 self.window_kept = true;
                 return Some(w);
             }
         }
         self.window_kept = false;
-        self.window = complex_window(
+        let mut next = complex_window(
             route,
             self.passed_cm,
             progress_cm,
             sampled_at_mono_ms,
             self.eta,
         );
-        self.window.map(|(w, _)| w)
+        // Keep the earlier start if we just passed an earlier trigger inside an active
+        // grouped/merged window while later triggers of that same window remain ahead.
+        if let (Some((prev_w, prev_first, prev_last)), Some((new_w, new_first, _))) =
+            (prev, &mut next)
+        {
+            if prev_first < first
+                && *new_first <= prev_last
+                && prev_w.end_monotonic_ms.is_some_and(|end| now <= end)
+            {
+                new_w.start_monotonic_ms = new_w.start_monotonic_ms.min(prev_w.start_monotonic_ms);
+            }
+        }
+        self.window = next;
+        self.window.map(|(w, _, _)| w)
     }
 
     /// Index of the first maneuver not passed yet.

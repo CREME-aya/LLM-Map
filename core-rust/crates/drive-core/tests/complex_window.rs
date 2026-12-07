@@ -3,10 +3,15 @@
 use contracts::horizon::{
     Arrow, ComplexWindow, Evidence, HorizonStatus, Maneuver, ManeuverHorizon,
 };
-use contracts::route::{RouteBundle, RouteCommitRequest, EDGE_FLAG_MOTORWAY};
+use contracts::route::{
+    RouteBundle, RouteCommitRequest, EDGE_FLAG_MOTORWAY, EDGE_FLAG_RESIDENTIAL,
+};
 use contracts::tick::{Fix, TickInput, TickOutput};
-use drive_core::horizon::{p3_available_in, p3_available_ms};
-use drive_core::junction::{classify, is_avoid_target, is_complex_trigger, JunctionClass};
+use drive_core::horizon::{p3_available_in, p3_available_ms, COMPLEX_MERGE_GAP_MS};
+use drive_core::junction::{
+    classify, is_avoid_target, is_complex_trigger, is_complex_trigger_for,
+    is_departure_width_unknown, JunctionClass,
+};
 use drive_core::{Session, SessionConfig};
 use serde_json::{json, Value};
 
@@ -425,9 +430,11 @@ fn window_on_an_ordinary_road() {
     assert_eq!(h.status, HorizonStatus::Tracking);
     assert_eq!(h.upcoming[0].maneuver.arrow, Arrow::Left);
     assert_eq!(h.next_complex_window, Some(expected(&h, 1, 1, 30_000)));
-    // the first maneuver as right_unprotected: the window moves to it
+    // the first maneuver as right_unprotected (with maneuver 1 plain so its window does not
+    // merge with maneuver 0): the window moves to maneuver 0 alone
     let mut b = main_line();
     make_right_unprotected(&mut b.legs[0].maneuvers[0]);
+    plain(&mut b.legs[0].maneuvers[1], Arrow::Left);
     let mut s = session(&b);
     let h = tick(&mut s, 1_000, Some(fix_x(&b, 1_000, 10_000)))
         .horizon
@@ -543,6 +550,7 @@ fn eta_range_is_a_band_on_the_remaining_time() {
 fn window_on_a_motorway() {
     let mut b = main_line();
     make_right_unprotected(&mut b.legs[0].maneuvers[0]);
+    plain(&mut b.legs[0].maneuvers[1], Arrow::Left);
     let anchor = b.legs[0].maneuvers[0].anchor.along_route_cm;
     let mut seg_along = Vec::new();
     for ch in &b.legs[0].chunks {
@@ -772,5 +780,357 @@ fn p3_available_time_from_a_frame() {
     assert_eq!(
         p3_available_in(&h, 1_000, 1_500),
         Some(w.start_monotonic_ms - 1_000 - 1_500 - 5_000)
+    );
+}
+
+// ---- Item 5: merging close complex windows (< 15 s, same leg only) ---------------------
+
+/// `(local_along_cm, is_trigger, depart_flags)`
+type ManeuverSpec = (u32, bool, u32);
+/// `(leg_len_cm, maneuvers)`
+type LegSpec = (u32, Vec<ManeuverSpec>);
+
+/// Builds a synthetic 1-leg or 2-leg straight eastbound route (10 m/s = 1000 cm/s) with exact
+/// per-edge cum_time_ms so complex-window start/end gaps can be set to the exact millisecond.
+fn straight_route_legs(legs_spec: &[LegSpec]) -> RouteBundle {
+    use contracts::horizon::{ManeuverId, RouteAnchor, SideOfTraffic};
+    use contracts::route::{Chunk, Edge, Leg, OriginE7};
+    use contracts::{RouteKey, U64Str};
+
+    let rk = RouteKey {
+        trip_id: "t-cw".into(),
+        trip_revision: U64Str(1),
+        route_revision: U64Str(0),
+        graph_version: "jp-2026.11.0".into(),
+    };
+    let mut legs = Vec::new();
+    let mut route_along = 0u32;
+    let mut total_time = 0u32;
+    let mut next_edge_id = 1u64;
+    let origin_lat = 350_000_000i32;
+    let origin_lon = 1_390_000_000i32;
+    let k_lat = 72_955u32;
+    let k_lon = 59_762u32;
+
+    for (li, (leg_len, pts)) in legs_spec.iter().enumerate() {
+        let is_last_leg = li + 1 == legs_spec.len();
+        // Shape points: 0, each maneuver point, and leg_len.
+        let mut xs: Vec<u32> = vec![0];
+        for (a, _, _) in pts {
+            if *a > *xs.last().unwrap() && *a < *leg_len {
+                xs.push(*a);
+            }
+        }
+        xs.push(*leg_len);
+
+        let points_cm: Vec<[i32; 2]> = xs.iter().map(|&x| [x as i32, 0]).collect();
+        let bearing_cdeg: Vec<u16> = vec![9_000; xs.len() - 1];
+        let leg_origin_lon =
+            origin_lon + (i64::from(route_along) * 65_536 / i64::from(k_lon)) as i32;
+
+        let mut edges = Vec::new();
+        for wi in 0..xs.len() - 1 {
+            let len = xs[wi + 1] - xs[wi];
+            // 10 m/s = 1 cm per ms
+            let dt = len;
+            total_time += dt;
+            let flags = pts
+                .iter()
+                .find(|(a, _, _)| *a == xs[wi])
+                .map_or(0, |(_, _, f)| *f);
+            edges.push(Edge {
+                edge_id: U64Str(next_edge_id),
+                from_pt: wi as u32,
+                to_pt: (wi + 1) as u32,
+                length_cm: len,
+                cum_time_ms: total_time,
+                flags,
+            });
+            next_edge_id += 1;
+        }
+
+        let mut maneuvers = Vec::new();
+        for (ord, (a, is_trig, _)) in pts.iter().enumerate() {
+            let si = xs.iter().position(|x| x == a).unwrap() as u32;
+            let mut m = Maneuver {
+                id: ManeuverId {
+                    route_key: rk.clone(),
+                    leg_index: li as u32,
+                    ordinal: ord as u32,
+                },
+                anchor: RouteAnchor {
+                    leg_index: li as u32,
+                    leg_shape_index: si,
+                    along_route_cm: route_along + *a,
+                },
+                arrow: Arrow::Left,
+                junction_name: None,
+                road_name: None,
+                route_ref: None,
+                side_of_traffic: SideOfTraffic::Left,
+                crossing: c("no_crossing"),
+                approach_signal: c("present"),
+                right_turn_protection: c("protected"),
+                approach_width_mm: ev("confirmed", json!(7_000)),
+                departure_width_mm: ev("confirmed", json!(7_000)),
+                roundabout_leave_anchor: None,
+                roundabout_exit_number: None,
+                via: false,
+                advisory_flags: vec![],
+            };
+            if *is_trig {
+                make_right_unprotected(&mut m);
+            }
+            maneuvers.push(m);
+        }
+        // Final arrive maneuver on every leg (via=true on non-final legs).
+        maneuvers.push(Maneuver {
+            id: ManeuverId {
+                route_key: rk.clone(),
+                leg_index: li as u32,
+                ordinal: pts.len() as u32,
+            },
+            anchor: RouteAnchor {
+                leg_index: li as u32,
+                leg_shape_index: (xs.len() - 1) as u32,
+                along_route_cm: route_along + *leg_len,
+            },
+            arrow: Arrow::Arrive,
+            junction_name: None,
+            road_name: None,
+            route_ref: None,
+            side_of_traffic: SideOfTraffic::Left,
+            crossing: c("no_crossing"),
+            approach_signal: c("present"),
+            right_turn_protection: c("protected"),
+            approach_width_mm: ev("confirmed", json!(7_000)),
+            departure_width_mm: ev("confirmed", json!(7_000)),
+            roundabout_leave_anchor: None,
+            roundabout_exit_number: None,
+            via: !is_last_leg,
+            advisory_flags: vec![],
+        });
+
+        legs.push(Leg {
+            leg_index: li as u32,
+            along_route_start_cm: route_along,
+            length_cm: *leg_len,
+            chunks: vec![Chunk {
+                first_shape_index: 0,
+                origin_e7: OriginE7 {
+                    lat: origin_lat,
+                    lon: leg_origin_lon,
+                },
+                k_lat_q16: k_lat,
+                k_lon_q16: k_lon,
+                points_cm,
+                seg_along_cm: xs,
+                bearing_cdeg,
+            }],
+            edges,
+            maneuvers,
+        });
+        route_along += *leg_len;
+    }
+
+    RouteBundle {
+        route_key: rk,
+        eta_ms: total_time,
+        length_cm: route_along,
+        legs,
+        history_pois: vec![],
+    }
+}
+
+/// 04 §2.2 (Item 5): consecutive complex windows in the same leg merge when the gap
+/// `next.start - current.end` is strictly `< 15 s`, do NOT merge at `>= 15 s`, chain across
+/// 3+ triggers, keep the earlier start while passing intermediate triggers, and NEVER merge
+/// across a leg boundary.
+#[test]
+fn complex_windows_merge_under_15s_same_leg_and_never_across_legs() {
+    // At 10 m/s (1 cm = 1 ms), with EtaFactors default (earliest = 0.85, latest = 1.25) and
+    // sampled_at = 100_000, vehicle at x = 0:
+    //   Trigger A at 60_000 cm (60 s):
+    //     earliest = 51_000 -> start_A = 100_000 + 51_000 - 30_000 = 121_000
+    //     latest   = 75_000 -> end_A   = 100_000 + 75_000 +  5_000 = 180_000
+    //   To have gap == 15_000 ms (exact boundary, must NOT merge):
+    //     start_B = 180_000 + 15_000 = 195_000 -> earliest_B = 125_000
+    //     typical_B = ceil(125_000 / 0.85) = 147_059 -> earliest_B = 147_059 * 850 / 1000 = 125_000!
+    //   For gap == 14_999 ms (must MERGE):
+    //     typical_B = 147_058 -> earliest_B = 147_058 * 850 / 1000 = 124_999 -> start_B = 194_999 (< 195_000)!
+
+    // 1) Gap == 14_999 ms (< 15 s): MERGED into [start_A, end_B]
+    let b_merge = straight_route_legs(&[(300_000, vec![(60_000, true, 0), (147_058, true, 0)])]);
+    let mut s = session(&b_merge);
+    let h = tick(&mut s, 100_000, Some(fix_x(&b_merge, 100_000, 0)))
+        .horizon
+        .unwrap();
+    let w_a = expected(&h, 0, 0, 30_000);
+    let w_b = expected(&h, 1, 1, 30_000);
+    assert_eq!(
+        w_b.start_monotonic_ms - w_a.end_monotonic_ms.unwrap(),
+        COMPLEX_MERGE_GAP_MS - 1
+    );
+    assert_eq!(
+        h.next_complex_window,
+        Some(ComplexWindow {
+            start_monotonic_ms: w_a.start_monotonic_ms,
+            end_monotonic_ms: w_b.end_monotonic_ms,
+        }),
+        "gap 14_999 ms must merge"
+    );
+
+    // Passing trigger A at t=160_000/161_000 keeps us inside A's active window until its end
+    // (no P3 gap reopens immediately after crossing A).
+    tick(&mut s, 160_000, Some(fix_x(&b_merge, 160_000, 65_000)));
+    let h_mid = tick(&mut s, 161_000, Some(fix_x(&b_merge, 161_000, 66_000)))
+        .horizon
+        .unwrap();
+    assert_eq!(h_mid.upcoming[0].maneuver.id.ordinal, 1);
+    assert!(
+        h_mid.next_complex_window.unwrap().start_monotonic_ms <= 161_000,
+        "passing trigger A inside an active window must stay inside the window (no P3 gap)"
+    );
+    assert_eq!(p3_available_in(&h_mid, 161_000, 800), Some(0));
+
+    // 2) Gap == 15_000 ms (exact 15 s boundary): NOT merged
+    let b_sep = straight_route_legs(&[(300_000, vec![(60_000, true, 0), (147_059, true, 0)])]);
+    let mut s = session(&b_sep);
+    let h = tick(&mut s, 100_000, Some(fix_x(&b_sep, 100_000, 0)))
+        .horizon
+        .unwrap();
+    let w_a = expected(&h, 0, 0, 30_000);
+    let w_b = expected(&h, 1, 1, 30_000);
+    assert_eq!(
+        w_b.start_monotonic_ms - w_a.end_monotonic_ms.unwrap(),
+        COMPLEX_MERGE_GAP_MS
+    );
+    assert_eq!(
+        h.next_complex_window,
+        Some(w_a),
+        "gap == 15_000 ms must NOT merge"
+    );
+
+    // 3) 3-trigger chain merge in same leg: A (60 s), B (100 s), C (160 s)
+    let b_chain = straight_route_legs(&[(
+        300_000,
+        vec![(60_000, true, 0), (100_000, true, 0), (160_000, true, 0)],
+    )]);
+    let mut s = session(&b_chain);
+    let h = tick(&mut s, 100_000, Some(fix_x(&b_chain, 100_000, 0)))
+        .horizon
+        .unwrap();
+    let w_a = expected(&h, 0, 0, 30_000);
+    let w_c = expected(&h, 2, 2, 30_000);
+    assert_eq!(
+        h.next_complex_window,
+        Some(ComplexWindow {
+            start_monotonic_ms: w_a.start_monotonic_ms,
+            end_monotonic_ms: w_c.end_monotonic_ms,
+        }),
+        "3 chained windows within < 15 s gaps must merge into one"
+    );
+
+    // 4) Cross-leg triggers with overlapping windows (< 15 s): must NOT merge across leg 0 / leg 1!
+    let b_xleg = straight_route_legs(&[
+        (80_000, vec![(60_000, true, 0)]),
+        (200_000, vec![(20_000, true, 0)]), // along = 100_000 cm -> overlaps trigger A!
+    ]);
+    let mut s = session(&b_xleg);
+    let h = tick(&mut s, 100_000, Some(fix_x(&b_xleg, 100_000, 0)))
+        .horizon
+        .unwrap();
+    let w_leg0 = expected(&h, 0, 0, 30_000);
+    // upcoming[0] is leg 0 trigger, upcoming[1] is leg 0 via-arrive, upcoming[2] is leg 1 trigger
+    assert_eq!(h.upcoming[0].maneuver.id.leg_index, 0);
+    assert_eq!(h.upcoming[2].maneuver.id.leg_index, 1);
+    assert_eq!(
+        h.next_complex_window,
+        Some(w_leg0),
+        "complex windows must NEVER merge across leg boundaries"
+    );
+}
+
+// ---- Item 8: unknown-width residential road (edges.flags bit 16) -----------------------
+
+/// 04 §2.2 / §2.3 (Item 8): a maneuver departing onto a residential road (`edges.flags & 16`)
+/// with unknown width (`unknown` or safe-side `inferred >= 4.0 m`) triggers `next_complex_window`,
+/// is NOT an avoid-chip target (`is_avoid_target == false`), and confirmed `>= 4.0 m` does NOT
+/// trigger.
+#[test]
+fn unknown_width_residential_triggers_complex_window_but_not_avoid_target() {
+    let base = main_line().legs[0].maneuvers[0].clone();
+
+    // Unit-level truth table for is_departure_width_unknown / is_complex_trigger_for / is_avoid_target.
+    let mut m_unk = base.clone();
+    plain(&mut m_unk, Arrow::Left);
+    m_unk.departure_width_mm = unknown();
+    assert!(is_departure_width_unknown(&m_unk));
+    assert!(!is_complex_trigger(&m_unk));
+    assert!(!is_complex_trigger_for(&m_unk, false));
+    assert!(is_complex_trigger_for(&m_unk, true));
+    assert!(!is_avoid_target(&m_unk));
+
+    // Safe-side inferred >= 4.0 m is treated as unknown -> triggers on residential, not avoid target.
+    let mut m_inf_wide = base.clone();
+    plain(&mut m_inf_wide, Arrow::Left);
+    m_inf_wide.departure_width_mm = ev("inferred", json!(5_500));
+    assert!(is_departure_width_unknown(&m_inf_wide));
+    assert!(is_complex_trigger_for(&m_inf_wide, true));
+    assert!(!is_complex_trigger_for(&m_inf_wide, false));
+    assert!(!is_avoid_target(&m_inf_wide));
+
+    // Confirmed >= 4.0 m is known wide -> does NOT trigger even on residential.
+    let mut m_conf_wide = base.clone();
+    plain(&mut m_conf_wide, Arrow::Left);
+    m_conf_wide.departure_width_mm = ev("confirmed", json!(5_500));
+    assert!(!is_departure_width_unknown(&m_conf_wide));
+    assert!(!is_complex_trigger_for(&m_conf_wide, true));
+    assert!(!is_avoid_target(&m_conf_wide));
+
+    // Narrow (< 4.0 m confirmed or inferred) -> both complex trigger AND avoid target.
+    let mut m_narrow = base;
+    plain(&mut m_narrow, Arrow::Left);
+    m_narrow.departure_width_mm = ev("inferred", json!(3_500));
+    assert!(!is_departure_width_unknown(&m_narrow));
+    assert!(is_complex_trigger_for(&m_narrow, true));
+    assert!(is_avoid_target(&m_narrow));
+
+    // Session-level: plain Left departing onto EDGE_FLAG_RESIDENTIAL with unknown width opens
+    // next_complex_window; same maneuver on flags = 0 or with confirmed >= 4.0 m opens none.
+    let mut b_res = straight_route_legs(&[(200_000, vec![(60_000, false, EDGE_FLAG_RESIDENTIAL)])]);
+    b_res.legs[0].maneuvers[0].departure_width_mm = unknown();
+    let mut s = session(&b_res);
+    let h = tick(&mut s, 100_000, Some(fix_x(&b_res, 100_000, 0)))
+        .horizon
+        .unwrap();
+    assert_eq!(
+        h.next_complex_window,
+        Some(expected(&h, 0, 0, 30_000)),
+        "unknown-width residential departure must open next_complex_window"
+    );
+
+    // Confirmed wide on residential -> no window
+    let mut b_res_wide = b_res.clone();
+    b_res_wide.legs[0].maneuvers[0].departure_width_mm = ev("confirmed", json!(6_000));
+    let mut s = session(&b_res_wide);
+    let h = tick(&mut s, 100_000, Some(fix_x(&b_res_wide, 100_000, 0)))
+        .horizon
+        .unwrap();
+    assert_eq!(
+        h.next_complex_window, None,
+        "confirmed wide residential road must not open next_complex_window"
+    );
+
+    // Unknown width on non-residential (flags = 0) -> no window
+    let mut b_non_res = b_res;
+    b_non_res.legs[0].edges[1].flags = 0;
+    let mut s = session(&b_non_res);
+    let h = tick(&mut s, 100_000, Some(fix_x(&b_non_res, 100_000, 0)))
+        .horizon
+        .unwrap();
+    assert_eq!(
+        h.next_complex_window, None,
+        "unknown width on non-residential road must not open next_complex_window"
     );
 }

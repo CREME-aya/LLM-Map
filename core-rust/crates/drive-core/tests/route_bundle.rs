@@ -599,3 +599,82 @@ fn edge_pair_at_boundaries() {
     assert_eq!(r.edge_pair_at(e[0].2 + 1), e.get(2).map(|n| (e[1].0, n.0)));
     assert_eq!(r.edge_pair_at(e[e.len() - 1].2), None);
 }
+
+/// 04 §2.3 / §3.1: `edges.flags` accepts known bits 0..=4 (0..=31) and rejects unknown bits
+/// >= 32 with `E_SCHEMA` at both serde deserialization and `LoadedRoute::load` / `route_commit`.
+#[test]
+fn edge_flags_reject_unknown_bits_ge_32_with_e_schema() {
+    for good in [0u32, 1, 2, 4, 8, 16, 31] {
+        let mut v = min_value();
+        v["legs"][0]["edges"][0]["flags"] = good.into();
+        let b: RouteBundle =
+            serde_json::from_value(v).unwrap_or_else(|e| panic!("flags={good}: {e}"));
+        assert!(LoadedRoute::load(&b).is_ok(), "flags={good}");
+        let mut s = Session::new(SessionConfig::default());
+        assert!(commit(&mut s, None, b).is_ok(), "commit flags={good}");
+    }
+    for bad in [32u32, 33, 64, 1 << 31, u32::MAX] {
+        let mut v = min_value();
+        v["legs"][0]["edges"][0]["flags"] = bad.into();
+        assert!(
+            serde_json::from_value::<RouteBundle>(v).is_err(),
+            "serde must reject flags={bad}"
+        );
+        // Even if constructed directly in Rust, LoadedRoute::load & route_commit reject with E_SCHEMA.
+        let mut b = min_bundle();
+        b.legs[0].edges[0].flags = bad;
+        assert!(
+            LoadedRoute::load(&b).is_err(),
+            "load must reject flags={bad}"
+        );
+        let mut s = Session::new(SessionConfig::default());
+        assert_eq!(commit(&mut s, None, b), Err(ErrorCode::Schema));
+    }
+}
+
+/// 04 §2.1 #5 & #6: multi-leg `via: true` rules and `roundabout_exit_number` validation.
+#[test]
+fn maneuver_via_and_roundabout_exit_number_validation() {
+    let multi_json =
+        include_str!("../../../../schema/fixtures/valid/route-bundle.multi-leg-via.json");
+    let valid_multi: RouteBundle = serde_json::from_str(multi_json).unwrap();
+    assert!(LoadedRoute::load(&valid_multi).is_ok());
+
+    // 1) via=true on the final leg (destination) -> E_SCHEMA
+    let mut b = valid_multi.clone();
+    b.legs[1].maneuvers.last_mut().unwrap().via = true;
+    assert!(LoadedRoute::load(&b).is_err());
+    let mut s = Session::new(SessionConfig::default());
+    assert_eq!(commit(&mut s, None, b), Err(ErrorCode::Schema));
+
+    // 2) arrive on a non-final leg without via=true -> E_SCHEMA
+    let mut b = valid_multi.clone();
+    b.legs[0].maneuvers.last_mut().unwrap().via = false;
+    assert!(LoadedRoute::load(&b).is_err());
+
+    // 3) via=true on a non-last maneuver of a leg -> E_SCHEMA
+    let mut b = valid_multi.clone();
+    b.legs[0].maneuvers[0].arrow = contracts::horizon::Arrow::Arrive;
+    b.legs[0].maneuvers[0].via = true;
+    assert!(LoadedRoute::load(&b).is_err());
+
+    // 4) via=true on a non-arrive maneuver -> E_SCHEMA
+    let mut b = valid_multi.clone();
+    b.legs[0].maneuvers[0].via = true;
+    assert!(LoadedRoute::load(&b).is_err());
+
+    // 5) roundabout_exit_number = Some(0) -> E_SCHEMA
+    let mut b = valid_multi.clone();
+    b.legs[1].maneuvers[0].roundabout_exit_number = Some(0);
+    assert!(LoadedRoute::load(&b).is_err());
+
+    // 6) roundabout_exit_number on non-roundabout -> E_SCHEMA
+    let mut b = valid_multi.clone();
+    b.legs[0].maneuvers[0].roundabout_exit_number = Some(1);
+    assert!(LoadedRoute::load(&b).is_err());
+
+    // 7) roundabout without exit number (None) -> valid
+    let mut b = valid_multi;
+    b.legs[1].maneuvers[0].roundabout_exit_number = None;
+    assert!(LoadedRoute::load(&b).is_ok());
+}

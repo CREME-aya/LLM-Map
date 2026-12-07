@@ -33,8 +33,11 @@
 //! - `departure_width_mm` < 4.0 m (03 §3.2 provisional narrow threshold), confirmed or
 //!   inferred → `narrow` (entering a narrow road). A confirmed width >= 4.0 m is not narrow;
 //!   an inferred width >= 4.0 m and an unknown width are "width unknown", not narrow either.
-//!   TODO(04 §2.2): whether an unknown width on a residential road leans to narrow is
-//!   undecided (`edges.flags` has no road class), so it is not narrow for now.
+//! - Unknown width on a residential road (04 §2.2 / §2.3: departing edge has
+//!   `EDGE_FLAG_RESIDENTIAL = 16` and `departure_width_mm` is unknown or inferred >= 4.0 m):
+//!   triggers `next_complex_window` (`is_complex_trigger_for`), is NOT an avoid-chip target
+//!   (`is_avoid_target` stays false), and is scored separately from `narrow_m` as
+//!   `unknown_width_residential_m` (+15 s / 100 m in `rank`).
 //!
 //! A maneuver can be one crossing class and also `narrow` (e.g. a right turn into a narrow
 //! road); `merge` and the crossing classes are independent too.
@@ -125,13 +128,37 @@ pub fn classify(m: &Maneuver) -> Vec<JunctionClass> {
     out
 }
 
-/// Starts a complex window by itself (team decision 2026-11-26): a crossing of oncoming
-/// traffic (every `right_*` class, `right_protected` and `right_entry` included), a merge,
-/// or entering a narrow road. The other trigger — two or more maneuvers in one `group_id`
-/// — needs the route and is applied by the horizon (`HorizonFrames`).
-/// Every class is one of these, so this is "has any class".
+/// True when `departure_width_mm` does not establish a known road width (04 §2.2):
+/// `unknown`, or safe-side `inferred >= 4.0 m` (which the asymmetric Evidence rule treats as
+/// unknown). Confirmed widths and narrow (`< 4.0 m`) entries return `false`.
+pub fn is_departure_width_unknown(m: &Maneuver) -> bool {
+    match m.departure_width_mm.kind {
+        EvidenceKind::Confirmed => m
+            .departure_width_mm
+            .value
+            .as_ref()
+            .and_then(|v| v.as_u64())
+            .is_none(),
+        EvidenceKind::Inferred => !narrow_entry(m),
+        EvidenceKind::Unknown => true,
+    }
+}
+
+/// Starts a complex window by itself (04 §2.2): a crossing of oncoming traffic (every
+/// `right_*` class, `right_protected` and `right_entry` included), a merge, or entering a
+/// narrow road. Route-context triggers — `group_id` of 2+ maneuvers and entering an
+/// unknown-width residential road (`EDGE_FLAG_RESIDENTIAL`) — are applied via
+/// [`is_complex_trigger_for`] and `HorizonFrames`.
 pub fn is_complex_trigger(m: &Maneuver) -> bool {
     !classify(m).is_empty()
+}
+
+/// Route-aware complex-window trigger (04 §2.2): [`is_complex_trigger`] or entering a
+/// residential road (`departing_residential == true`, `edges.flags` bit 16) whose departure
+/// width is unknown (`is_departure_width_unknown`). Unknown-width residential entries trigger
+/// a complex window without becoming an avoid-chip target (`is_avoid_target` stays false).
+pub fn is_complex_trigger_for(m: &Maneuver, departing_residential: bool) -> bool {
+    is_complex_trigger(m) || (departing_residential && is_departure_width_unknown(m))
 }
 
 /// Target of the driving-time avoid chip (04 §4.3 "信号なし右折 / 狭路", widened by the team

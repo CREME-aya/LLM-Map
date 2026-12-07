@@ -224,7 +224,7 @@
     }
   },
   "deterministic_prefilter": {
-    "description": "Exact normalized Japanese short phrases handled deterministically by Rust dictionary matching (asr_result{text_class: dict, dict_norm}, < 50 ms, works in Tier 0) without invoking the SLM. YES matched here is one of the two valid route confirmation entry points (alongside user_tap); when pending_offer is none, YES/NO/CXL are rejected with NO_PENDING_TARGET (effective NOOP). While P3 history commentary is speaking, context_scoped_matches.P3_STOP takes precedence for ['やめて', '止めて', 'とめて', 'ストップ'] to stop P3 (Expired, save_for_later=false) without triggering CXL; outside P3 speaking, 'やめて' resolves to exact_matches.CXL as before, while 'キャンセル' / '取り消し' / '取り消して' / '戻して' / '元に戻して' always resolve to CXL.",
+    "description": "Exact normalized Japanese short phrases handled deterministically by Rust dictionary matching (asr_result{text_class: dict, dict_norm}, < 50 ms, works in Tier 0) without invoking the SLM. YES matched here is one of the two valid route confirmation entry points (alongside user_tap); when pending_offer is none, YES/NO/CXL are rejected with NO_PENDING_TARGET (effective NOOP). Per 05 §3.2, context_scoped_matches.AVOID_YES scopes ['回避', '回避して'] strictly to an active AvoidOffer (pending_offer == avoid); they never confirm L3 show_confirm or other confirmations (NO_PENDING_TARGET). While P3 history commentary is speaking, context_scoped_matches.P3_STOP takes precedence for ['やめて', '止めて', 'とめて', 'ストップ'] to stop P3 (Expired, save_for_later=false) without triggering CXL; outside P3 speaking, 'やめて' resolves to exact_matches.CXL as before, while 'キャンセル' / '取り消し' / '取り消して' / '戻して' / '元に戻して' always resolve to CXL.",
     "normalization": [
       "strip_whitespace",
       "strip_trailing_punctuation"
@@ -267,6 +267,27 @@
       ]
     },
     "context_scoped_matches": {
+      "AVOID_YES": {
+        "phrases": [
+          "回避",
+          "回避して"
+        ],
+        "active_when": "avoid_offer_active",
+        "resolves_to": "YES",
+        "when_inactive": "NO_PENDING_TARGET",
+        "dispatch_rules": {
+          "when_avoid_offer_active": "['回避', '回避して'] confirm the active AvoidOffer only.",
+          "when_avoid_offer_inactive": "['回避', '回避して'] are never accepted for L3 override confirmation (show_confirm) or any other pending confirmation; rejected with NO_PENDING_TARGET.",
+          "general_yes_phrases": [
+            "はい",
+            "お願い",
+            "お願いします",
+            "それで",
+            "変更して"
+          ]
+        },
+        "spec_reference": "docs/specs/05-inference-tier-and-audio.md#3.2"
+      },
       "P3_STOP": {
         "phrases": [
           "やめて",

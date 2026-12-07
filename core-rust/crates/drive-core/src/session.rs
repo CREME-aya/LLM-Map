@@ -68,7 +68,7 @@ pub struct SessionConfig {
     /// Fix freshness limit (ms; 07 §1: 2.5 s).
     pub fix_stale_ms: u64,
     /// How long a reroute / explicit-plan ok returned while `uncertain` is held for a
-    /// later commit (ms; 10 s, provisional: 04 §3 leaves it to Gate 7).
+    /// later commit (ms; 04 §3 / 07 §1: 10 s, provisional).
     pub commit_hold_ms: u64,
     /// `eta_range_ms` factors in per-mille of the remaining time (04 §2.2, provisional:
     /// earliest 850 = × 0.85, latest 1250 = × 1.25; no basis yet, Gate 2 / 3 calibrate).
@@ -1635,7 +1635,7 @@ impl Session {
                     dict_norm: Some(norm),
                 } if avoid::is_dict_yes(&norm) => {
                     let captured = self.asr_targets.remove(&utterance_id);
-                    // Consent to the confirmation / offer on screen only (03 §4.2, 04 §4.3).
+                    // Consent to the confirmation / offer on screen only (03 §4.2, 04 §4.3, 05 §3.2).
                     // If `asr_started` recorded the proposal active at speech start, consent
                     // never transfers to a proposal that replaced it or appeared afterwards.
                     if let OverrideState::Confirming { req_id, target, .. } = &self.override_state {
@@ -1664,6 +1664,41 @@ impl Session {
                             }
                         }
                         self.consent(now, at, "dict_yes", &mut fx, &mut extra_log);
+                    } else {
+                        extra_log.push(log_at(
+                            at,
+                            "dict_yes_no_target",
+                            Some("NO_PENDING_TARGET".to_owned()),
+                        ));
+                    }
+                }
+                EventBody::AsrResult {
+                    utterance_id,
+                    text_class: TextClass::Dict,
+                    dict_norm: Some(norm),
+                } if avoid::is_dict_avoid_yes(&norm) => {
+                    let captured = self.asr_targets.remove(&utterance_id);
+                    // 05 §3.2: "回避 / 回避して" are accepted ONLY when an AvoidOffer is active;
+                    // never for L3 show_confirm or any other confirmation (NO_PENDING_TARGET).
+                    if let AvoidState::Offered { req_id, offer, .. } = &self.avoid {
+                        if let Some(expected) = &captured {
+                            if expected.as_deref() != Some(offer.offer_id.as_str()) {
+                                extra_log.push(log_req(
+                                    at,
+                                    "avoid_consent_refused",
+                                    req_id,
+                                    "proposal_changed",
+                                ));
+                                continue;
+                            }
+                        }
+                        self.consent(now, at, "dict_yes", &mut fx, &mut extra_log);
+                    } else {
+                        extra_log.push(log_at(
+                            at,
+                            "dict_yes_no_target",
+                            Some("NO_PENDING_TARGET".to_owned()),
+                        ));
                     }
                 }
                 EventBody::AsrResult {
@@ -1755,11 +1790,13 @@ impl Session {
                         self.thermal = lvl;
                     }
                 }
-                // TODO(drive-core): ASR (asr_* other than dict yes/stop, override_ready,
-                // user_tap for overrides / confirm screens), inference tier, low memory.
+                // TODO(drive-core): natural-language ASR / override_ready, inference tier, low memory.
                 _ => {}
             }
         }
+        // Drop an expired hold (> 10 s, 04 §3) before checking off-route reroute so a
+        // confirmed off-route on the expiry tick immediately starts a normal reroute.
+        self.planner.expire_held(now, &mut fx);
         if let Some(fix) = tick_fix {
             self.maybe_request_reroute(now, fix, &mut fx);
         }

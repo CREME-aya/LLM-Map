@@ -155,15 +155,23 @@ pub struct Edge {
     /// Travel time from the route start to the end of this edge (ms, non-decreasing over
     /// the whole route). Remaining ETA = `eta_ms` - time at the matched position.
     pub cum_time_ms: u32,
-    /// Bit set, see `EDGE_FLAG_*`. TODO(schema-v1): flag catalogue is provisional.
+    /// Bit set, see `EDGE_FLAG_*` (04 §2.3 / §3.1). Unknown bits (`>= 32`) are rejected (`E_SCHEMA`).
+    #[serde(deserialize_with = "edge_flags")]
     pub flags: u32,
 }
 
-/// Provisional edge flags (not in docs yet).
+/// Edge flags (04 §2.3 / §3.1): bits 0..=4 are defined; bits >= 5 (>= 32) are reserved (`E_SCHEMA`).
 pub const EDGE_FLAG_TUNNEL: u32 = 1 << 0;
 pub const EDGE_FLAG_MOTORWAY: u32 = 1 << 1;
 pub const EDGE_FLAG_TOLL: u32 = 1 << 2;
 pub const EDGE_FLAG_FERRY: u32 = 1 << 3;
+pub const EDGE_FLAG_RESIDENTIAL: u32 = 1 << 4;
+/// Mask of all known `edges.flags` bits (`0..=31`). Any bit outside this mask is `E_SCHEMA`.
+pub const EDGE_FLAGS_KNOWN_MASK: u32 = EDGE_FLAG_TUNNEL
+    | EDGE_FLAG_MOTORWAY
+    | EDGE_FLAG_TOLL
+    | EDGE_FLAG_FERRY
+    | EDGE_FLAG_RESIDENTIAL;
 
 /// Upper bound accepted for `k_*_q16` (16 cm per 1e-7 degree, far above the real
 /// 1.1132): keeps `(delta_e7 as i64) * k` well inside i64.
@@ -277,6 +285,16 @@ fn k_q16<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     if v == 0 || v > K_Q16_MAX {
         return Err(serde::de::Error::custom(format!(
             "k_*_q16 out of range (1..=2^20): {v}"
+        )));
+    }
+    Ok(v)
+}
+
+fn edge_flags<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = u32::deserialize(d)?;
+    if v & !EDGE_FLAGS_KNOWN_MASK != 0 {
+        return Err(serde::de::Error::custom(format!(
+            "edges.flags has unknown bit(s) >= 32: {v}"
         )));
     }
     Ok(v)

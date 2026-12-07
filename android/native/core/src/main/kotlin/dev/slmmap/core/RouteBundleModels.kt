@@ -79,7 +79,19 @@ data class RouteEdge(
         require(toPt in 0L..RouteChunk.U32_MAX) { "toPt out of u32 range: $toPt" }
         require(lengthCm in 0L..RouteChunk.U32_MAX) { "lengthCm out of u32 range: $lengthCm" }
         require(cumTimeMs in 0L..RouteChunk.U32_MAX) { "cumTimeMs out of u32 range: $cumTimeMs" }
-        require(flags in 0L..RouteChunk.U32_MAX) { "flags out of u32 range: $flags" }
+        require(flags in 0L..EDGE_FLAGS_KNOWN_MASK) {
+            "edges.flags has unknown bit(s) >= 32 (04 §2.3): $flags"
+        }
+    }
+
+    companion object {
+        const val FLAG_TUNNEL: Long = 1L shl 0
+        const val FLAG_MOTORWAY: Long = 1L shl 1
+        const val FLAG_TOLL: Long = 1L shl 2
+        const val FLAG_FERRY: Long = 1L shl 3
+        const val FLAG_RESIDENTIAL: Long = 1L shl 4
+        const val EDGE_FLAGS_KNOWN_MASK: Long =
+            FLAG_TUNNEL or FLAG_MOTORWAY or FLAG_TOLL or FLAG_FERRY or FLAG_RESIDENTIAL
     }
 }
 
@@ -106,23 +118,17 @@ data class RouteAnchor(
     }
 }
 
-sealed interface ManeuverArrow {
-    data class Simple(val wireValue: String) : ManeuverArrow {
-        init {
-            require(wireValue in SIMPLE_ARROWS) { "Unknown ManeuverArrow: $wireValue" }
-        }
-    }
-
-    data class Roundabout(val exitNumber: Int? = null) : ManeuverArrow {
-        init {
-            if (exitNumber != null) {
-                require(exitNumber in 0..255) { "roundabout.exitNumber out of range (0..255): $exitNumber" }
-            }
-        }
+/**
+ * Maneuver arrow (04 §2 / §2.1 #6): all variants including `"roundabout"` are bare snake_case strings;
+ * optional roundabout exit number lives on [RouteManeuver.roundaboutExitNumber].
+ */
+data class ManeuverArrow(val wireValue: String) {
+    init {
+        require(wireValue in VALID_ARROWS) { "Unknown ManeuverArrow: $wireValue" }
     }
 
     companion object {
-        val SIMPLE_ARROWS: Set<String> = setOf(
+        val VALID_ARROWS: Set<String> = setOf(
             "left",
             "right",
             "slight_left",
@@ -141,6 +147,7 @@ sealed interface ManeuverArrow {
             "exit_left",
             "exit_right",
             "exit",
+            "roundabout",
             "ferry_board",
             "ferry_leave",
             "straight_decision",
@@ -168,8 +175,14 @@ sealed interface Evidence {
     data class Confirmed(
         val value: JsonElement,
         val sourceRef: String,
-        val observedAt: JsonElement? = null,
-    ) : Evidence
+        val observedAt: Long? = null,
+    ) : Evidence {
+        init {
+            if (observedAt != null) {
+                require(observedAt >= 0L) { "Evidence.observed_at must be >= 0 (UnixS): $observedAt" }
+            }
+        }
+    }
 
     data class Inferred(
         val value: JsonElement,
@@ -197,9 +210,22 @@ data class RouteManeuver(
     val roadName: String? = null,
     val routeRef: String? = null,
     val roundaboutLeaveAnchor: RouteAnchor? = null,
+    val roundaboutExitNumber: Int? = null,
+    val via: Boolean = false,
 ) {
     init {
         require(sideOfTraffic == "left") { "side_of_traffic must be 'left', got: $sideOfTraffic" }
+        if (via) {
+            require(arrow.wireValue == "arrive") { "Maneuver.via=true requires arrow='arrive', got '${arrow.wireValue}'" }
+        }
+        if (roundaboutExitNumber != null) {
+            require(roundaboutExitNumber in 1..255) {
+                "Maneuver.roundabout_exit_number must be in 1..255, got $roundaboutExitNumber"
+            }
+            require(arrow.wireValue == "roundabout") {
+                "Maneuver.roundabout_exit_number requires arrow='roundabout', got '${arrow.wireValue}'"
+            }
+        }
     }
 }
 
@@ -304,6 +330,8 @@ object RouteBundleCodec {
         "road_name",
         "route_ref",
         "roundabout_leave_anchor",
+        "roundabout_exit_number",
+        "via",
     )
     private val HISTORY_POI_KEYS = setOf("poi_id", "along_route_cm", "versions")
     private val HISTORY_VERSION_KEYS = setOf("kind", "content_ref", "duration_ms")
@@ -461,6 +489,18 @@ object RouteBundleCodec {
         } else {
             null
         }
+        val roundaboutExitNumber = if ("roundabout_exit_number" in obj) {
+            WireCodec.requireStrictInt(obj, "roundabout_exit_number")
+        } else {
+            null
+        }
+        val via = if ("via" in obj) {
+            val v = WireCodec.requireStrictBoolean(obj, "via")
+            require(v) { "Maneuver.via must be true when present (omit for non-via)" }
+            true
+        } else {
+            false
+        }
         val flags = WireCodec.requireArray(obj, "advisory_flags").mapIndexed { idx, el ->
             WireCodec.requireStrictStringElement(el, "advisory_flags[$idx]")
         }
@@ -479,6 +519,8 @@ object RouteBundleCodec {
             roadName = if ("road_name" in obj) WireCodec.requireStrictString(obj, "road_name") else null,
             routeRef = if ("route_ref" in obj) WireCodec.requireStrictString(obj, "route_ref") else null,
             roundaboutLeaveAnchor = leaveAnchor,
+            roundaboutExitNumber = roundaboutExitNumber,
+            via = via,
         )
     }
 
@@ -505,6 +547,12 @@ object RouteBundleCodec {
         if (m.roundaboutLeaveAnchor != null) {
             put("roundabout_leave_anchor", encodeAnchor(m.roundaboutLeaveAnchor))
         }
+        if (m.roundaboutExitNumber != null) {
+            put("roundabout_exit_number", m.roundaboutExitNumber)
+        }
+        if (m.via) {
+            put("via", true)
+        }
         put("advisory_flags", buildJsonArray { m.advisoryFlags.forEach { add(JsonPrimitive(it)) } })
     }
 
@@ -523,32 +571,14 @@ object RouteBundleCodec {
         put("along_route_cm", anchor.alongRouteCm)
     }
 
-    private fun decodeArrow(el: JsonElement): ManeuverArrow = when (el) {
-        is JsonPrimitive -> {
-            require(el.isString) { "Arrow primitive must be a string: $el" }
-            ManeuverArrow.Simple(el.content)
-        }
-        is JsonObject -> {
-            WireCodec.requireKeysInRange(el, setOf("roundabout"), setOf("roundabout"), "RoundaboutArrow")
-            val rb = WireCodec.requireObject(el, "roundabout")
-            WireCodec.requireKeysInRange(rb, emptySet(), setOf("exit_number"), "RoundaboutArrow.roundabout")
-            val exitNumber = if ("exit_number" in rb) WireCodec.requireStrictInt(rb, "exit_number") else null
-            ManeuverArrow.Roundabout(exitNumber = exitNumber)
-        }
-        else -> throw IllegalArgumentException("Invalid Arrow element: $el")
+    private fun decodeArrow(el: JsonElement): ManeuverArrow {
+        val prim = el as? JsonPrimitive
+            ?: throw IllegalArgumentException("Arrow must be a snake_case string (04 §2.1 #6), got: $el")
+        require(prim.isString) { "Arrow primitive must be a string: $el" }
+        return ManeuverArrow(prim.content)
     }
 
-    private fun encodeArrow(arrow: ManeuverArrow): JsonElement = when (arrow) {
-        is ManeuverArrow.Simple -> JsonPrimitive(arrow.wireValue)
-        is ManeuverArrow.Roundabout -> buildJsonObject {
-            put(
-                "roundabout",
-                buildJsonObject {
-                    if (arrow.exitNumber != null) put("exit_number", arrow.exitNumber)
-                },
-            )
-        }
-    }
+    private fun encodeArrow(arrow: ManeuverArrow): JsonElement = JsonPrimitive(arrow.wireValue)
 
     private fun decodeEvidence(obj: JsonObject, allowedStringValues: Set<String>?): Evidence {
         val kind = WireCodec.requireStrictString(obj, "kind")
@@ -565,7 +595,7 @@ object RouteBundleCodec {
                 Evidence.Confirmed(
                     value = value,
                     sourceRef = WireCodec.requireStrictString(obj, "source_ref"),
-                    observedAt = obj["observed_at"],
+                    observedAt = if ("observed_at" in obj) WireCodec.requireStrictNonNegativeLong(obj, "observed_at") else null,
                 )
             }
             "inferred" -> {

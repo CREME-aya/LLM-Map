@@ -305,8 +305,10 @@
           "description": "Travel time from the route start to the end of this edge (ms, non-decreasing over the route). Remaining ETA = eta_ms - time at the matched position."
         },
         "flags": {
-          "$ref": "#/$defs/U32",
-          "description": "Bit set. Provisional (TODO(schema-v1)): 1 tunnel, 2 motorway, 4 toll, 8 ferry."
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 31,
+          "description": "Bit set (04 §2.3 / §3.1): 1 tunnel, 2 motorway, 4 toll, 8 ferry, 16 residential (highway=residential / unclassified). Bits >= 32 are reserved and rejected (E_SCHEMA)."
         }
       }
     }

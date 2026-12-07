@@ -204,3 +204,67 @@ fn fix_is_integer_and_range_checked() {
     assert_eq!(back["fix"]["lat_e7"], 356812345);
     assert!(back["fix"].get("bearing_cdeg").is_none());
 }
+
+/// 05 §5.1: `utterance_token` is an opaque string of 1..=64 chars in `tts_*` events and
+/// `VoiceCmd` (`speak` / `stop`).
+#[test]
+fn utterance_token_length_boundaries_in_events_and_voice_cmds() {
+    let exact_64 = "t".repeat(64);
+    let exact_64_unicode = "あ".repeat(64);
+    let too_long_65 = "t".repeat(65);
+    let too_long_65_unicode = "あ".repeat(65);
+
+    for kind in ["tts_started", "tts_done", "tts_stopped"] {
+        for good in ["t", exact_64.as_str(), exact_64_unicode.as_str()] {
+            let s = format!(r#"{{"at_mono_ms":1,"kind":"{kind}","token":"{good}"}}"#);
+            assert!(
+                serde_json::from_str::<Event>(&s).is_ok(),
+                "{kind} should accept len={}",
+                good.chars().count()
+            );
+        }
+        for bad in ["", too_long_65.as_str(), too_long_65_unicode.as_str()] {
+            let s = format!(r#"{{"at_mono_ms":1,"kind":"{kind}","token":"{bad}"}}"#);
+            assert!(
+                serde_json::from_str::<Event>(&s).is_err(),
+                "{kind} should reject len={}",
+                bad.chars().count()
+            );
+        }
+    }
+
+    for good in ["t", exact_64.as_str(), exact_64_unicode.as_str()] {
+        for json in [
+            format!(
+                r#"{{"voice":"speak","token":"{good}","priority":"p1","template_id":"arrive","params":{{"stop":"destination"}}}}"#
+            ),
+            format!(
+                r#"{{"voice":"speak","token":"{good}","priority":"p3","content_ref":"poi/1/short"}}"#
+            ),
+            format!(r#"{{"voice":"stop","token":"{good}"}}"#),
+        ] {
+            assert!(
+                serde_json::from_str::<contracts::tick::VoiceCmd>(&json).is_ok(),
+                "VoiceCmd should accept len={}",
+                good.chars().count()
+            );
+        }
+    }
+    for bad in ["", too_long_65.as_str(), too_long_65_unicode.as_str()] {
+        for json in [
+            format!(
+                r#"{{"voice":"speak","token":"{bad}","priority":"p1","template_id":"arrive","params":{{"stop":"destination"}}}}"#
+            ),
+            format!(
+                r#"{{"voice":"speak","token":"{bad}","priority":"p3","content_ref":"poi/1/short"}}"#
+            ),
+            format!(r#"{{"voice":"stop","token":"{bad}"}}"#),
+        ] {
+            assert!(
+                serde_json::from_str::<contracts::tick::VoiceCmd>(&json).is_err(),
+                "VoiceCmd should reject len={}",
+                bad.chars().count()
+            );
+        }
+    }
+}

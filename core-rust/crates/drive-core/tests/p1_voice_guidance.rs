@@ -409,7 +409,12 @@ fn ordinary_road_prepare_now_arrive_timing_and_no_duplicates() {
     let sp_arr = p1_speaks(&o_arr);
     assert_eq!(sp_arr.len(), 1);
     assert_eq!(sp_arr[0].1, TEMPLATE_ARRIVE);
-    assert!(sp_arr[0].2.is_empty(), "arrive has no params");
+    assert_eq!(
+        sp_arr[0].2.get("stop"),
+        Some(&VoiceParamValue::enum_str("destination")),
+        "destination arrive carries stop=destination"
+    );
+    assert_eq!(sp_arr[0].2.len(), 1);
     let parsed_arr = parse_p1_maneuver_token(sp_arr[0].0).unwrap();
     assert_eq!(
         (
@@ -1105,24 +1110,18 @@ fn route_changed_all_four_reasons_signed_delta_and_zero_old_revision_speech() {
 ///    `horizon.upcoming[0].maneuver.id` 100%, with 0 old-revision utterances across a mid-route switch.
 #[test]
 fn gate7_ui_and_voice_maneuver_ids_match_100_percent() {
-    let b1 = build_route(
+    let mut b1 = build_route(
         1_500,
         10,
         None,
         vec![
             (0, 400, Arrow::Right, false),
-            (
-                1,
-                900,
-                Arrow::Roundabout {
-                    exit_number: Some(2),
-                },
-                false,
-            ),
+            (1, 900, Arrow::Roundabout, false),
             (2, 1_500, Arrow::Arrive, false),
         ],
         vec![],
     );
+    b1.legs[0].maneuvers[1].roundabout_exit_number = Some(2);
     let mut s = Session::new(SessionConfig::default());
     let rk1 = commit_initial(&mut s, &b1);
 
@@ -1218,13 +1217,7 @@ fn entering_inside_now_window_skips_stale_prepare() {
 fn arrow_and_target_kind_snake_case_strings() {
     assert_eq!(Arrow::Right.as_str(), "right");
     assert_eq!(Arrow::UTurnLeft.as_str(), "u_turn_left");
-    assert_eq!(
-        Arrow::Roundabout {
-            exit_number: Some(3)
-        }
-        .as_str(),
-        "roundabout"
-    );
+    assert_eq!(Arrow::Roundabout.as_str(), "roundabout");
     assert_eq!(Arrow::StraightDecision.as_str(), "straight_decision");
     assert_eq!(Arrow::Arrive.as_str(), "arrive");
 
@@ -1233,5 +1226,222 @@ fn arrow_and_target_kind_snake_case_strings() {
     assert_eq!(
         AvoidTargetKind::RightTurnAndNarrow.as_str(),
         "right_and_narrow"
+    );
+}
+
+/// 10. Item 3 (04 §2.1 #5 & #6, 05 §5.1):
+/// - Multi-leg waypoint (`arrive` + `via: true`) speaks `arrive` with `params.stop = "via"`
+///   (and no `maneuver_prepare`), then continues on leg 1 to speak destination `arrive` with
+///   `params.stop = "destination"`.
+/// - Roundabout with `roundabout_exit_number: Some(2)` includes `params.exit_number = 2` on both
+///   `maneuver_prepare` and `maneuver_now`; roundabout without exit number omits `exit_number`.
+#[test]
+fn voice_params_stop_for_via_and_exit_number_for_roundabout() {
+    // Part A: Multi-leg via + roundabout with exit_number = 2 + destination
+    let multi_json =
+        include_str!("../../../../schema/fixtures/valid/route-bundle.multi-leg-via.json");
+    let mut b: RouteBundle = serde_json::from_str(multi_json).unwrap();
+    // Scale times to 10 m/s (1 cm = 1 ms) so prepare (30 s) and now (8 s) windows are distinct:
+    // leg 0: 0..150 m (15 s) Left, 150..300 m (30 s) Arrive(via=true)
+    // leg 1: 300..900 m (90 s) Roundabout(exit=2), 900..1500 m (150 s) Arrive(destination)
+    b.eta_ms = 150_000;
+    b.length_cm = 150_000;
+    b.legs[0].length_cm = 30_000;
+    b.legs[0].edges[0].cum_time_ms = 15_000;
+    b.legs[0].edges[1].cum_time_ms = 30_000;
+    b.legs[1].along_route_start_cm = 30_000;
+    b.legs[1].length_cm = 120_000;
+    b.legs[1].chunks[0].points_cm = vec![[0, 0], [60_000, 0], [120_000, 0]];
+    b.legs[1].chunks[0].seg_along_cm = vec![0, 60_000, 120_000];
+    b.legs[1].edges[0].length_cm = 60_000;
+    b.legs[1].edges[0].cum_time_ms = 90_000;
+    b.legs[1].edges[0].flags = 0; // ordinary road so prepare=30 s / now=8 s
+    b.legs[1].edges[1].length_cm = 60_000;
+    b.legs[1].edges[1].cum_time_ms = 150_000;
+    b.legs[1].maneuvers[0].anchor.along_route_cm = 90_000;
+    b.legs[1].maneuvers[1].anchor.along_route_cm = 150_000;
+
+    let mut s = Session::new(SessionConfig {
+        fix_stale_ms: 200_000,
+        ..Default::default()
+    });
+    commit_initial(&mut s, &b);
+
+    // Pass leg 0 Left (150 m) with 2 fixes at 160 m, 170 m -> upcoming[0] is leg 0 Arrive(via=true) at 300 m.
+    // Remaining at 170 m = 130 m -> typical 13 s (<= 30 s), earliest 11.05 s (> 8 s):
+    // arrive must NOT emit maneuver_prepare!
+    tick(&mut s, 10_000, Some(fix_xy(&b, 10_000, 16_000, 0)), vec![]);
+    let o_no_prep = tick(&mut s, 11_000, Some(fix_xy(&b, 11_000, 17_000, 0)), vec![]);
+    assert!(
+        p1_speaks(&o_no_prep).is_empty(),
+        "via arrive must not emit maneuver_prepare"
+    );
+
+    // Move to 230 m (remaining 70 m -> earliest = 5.95 s <= 8 s) -> arrive{stop: "via"}!
+    let o_via = tick(&mut s, 12_000, Some(fix_xy(&b, 12_000, 23_000, 0)), vec![]);
+    let sp_via = p1_speaks(&o_via);
+    assert_eq!(sp_via.len(), 1);
+    assert_eq!(sp_via[0].1, TEMPLATE_ARRIVE);
+    assert_eq!(sp_via[0].2.len(), 1);
+    assert_eq!(sp_via[0].2["stop"], VoiceParamValue::enum_str("via"));
+
+    // Pass leg 0 via-arrive (300 m) with 2 fixes at 350 m, 360 m -> upcoming[0] is Roundabout(exit=2) at 900 m.
+    tick(&mut s, 20_000, Some(fix_xy(&b, 20_000, 35_000, 0)), vec![]);
+    tick(&mut s, 21_000, Some(fix_xy(&b, 21_000, 36_000, 0)), vec![]);
+
+    // At 650 m (remaining 250 m -> typical 25 s <= 30 s, earliest 21.25 s > 8 s) -> maneuver_prepare with exit_number=2!
+    let o_rb_prep = tick(&mut s, 22_000, Some(fix_xy(&b, 22_000, 65_000, 0)), vec![]);
+    let sp_rb_prep = p1_speaks(&o_rb_prep);
+    assert_eq!(sp_rb_prep.len(), 1);
+    assert_eq!(sp_rb_prep[0].1, TEMPLATE_MANEUVER_PREPARE);
+    assert_eq!(
+        sp_rb_prep[0].2["arrow"],
+        VoiceParamValue::enum_str("roundabout")
+    );
+    assert_eq!(sp_rb_prep[0].2["exit_number"], VoiceParamValue::from(2u32));
+
+    // At 830 m (remaining 70 m -> earliest 5.95 s <= 8 s) -> maneuver_now with exit_number=2!
+    let o_rb_now = tick(&mut s, 23_000, Some(fix_xy(&b, 23_000, 83_000, 0)), vec![]);
+    let sp_rb_now = p1_speaks(&o_rb_now);
+    assert_eq!(sp_rb_now.len(), 1);
+    assert_eq!(sp_rb_now[0].1, TEMPLATE_MANEUVER_NOW);
+    assert_eq!(
+        sp_rb_now[0].2["arrow"],
+        VoiceParamValue::enum_str("roundabout")
+    );
+    assert_eq!(sp_rb_now[0].2["exit_number"], VoiceParamValue::from(2u32));
+
+    // Pass Roundabout (900 m) -> at 1430 m (remaining 70 m to destination 1500 m) -> arrive{stop: "destination"}!
+    tick(&mut s, 30_000, Some(fix_xy(&b, 30_000, 95_000, 0)), vec![]);
+    tick(&mut s, 31_000, Some(fix_xy(&b, 31_000, 96_000, 0)), vec![]);
+    let o_dest = tick(&mut s, 32_000, Some(fix_xy(&b, 32_000, 143_000, 0)), vec![]);
+    let sp_dest = p1_speaks(&o_dest);
+    assert_eq!(sp_dest.len(), 1);
+    assert_eq!(sp_dest[0].1, TEMPLATE_ARRIVE);
+    assert_eq!(sp_dest[0].2.len(), 1);
+    assert_eq!(
+        sp_dest[0].2["stop"],
+        VoiceParamValue::enum_str("destination")
+    );
+
+    // Part B: Roundabout WITHOUT roundabout_exit_number -> exit_number omitted in both prepare & now!
+    let b_no_exit = build_route(
+        1_000,
+        10,
+        None,
+        vec![
+            (0, 600, Arrow::Roundabout, false),
+            (1, 1_000, Arrow::Arrive, false),
+        ],
+        vec![],
+    );
+    assert_eq!(b_no_exit.legs[0].maneuvers[0].roundabout_exit_number, None);
+    let mut s2 = Session::new(SessionConfig::default());
+    commit_initial(&mut s2, &b_no_exit);
+    let o_p = tick(
+        &mut s2,
+        10_000,
+        Some(fix_xy(&b_no_exit, 10_000, 35_000, 0)),
+        vec![],
+    );
+    let sp_p = p1_speaks(&o_p);
+    assert_eq!(sp_p.len(), 1);
+    assert_eq!(sp_p[0].1, TEMPLATE_MANEUVER_PREPARE);
+    assert_eq!(sp_p[0].2["arrow"], VoiceParamValue::enum_str("roundabout"));
+    assert!(
+        !sp_p[0].2.contains_key("exit_number"),
+        "exit_number must be omitted when unknown"
+    );
+    let o_n = tick(
+        &mut s2,
+        11_000,
+        Some(fix_xy(&b_no_exit, 11_000, 53_000, 0)),
+        vec![],
+    );
+    let sp_n = p1_speaks(&o_n);
+    assert_eq!(sp_n.len(), 1);
+    assert_eq!(sp_n[0].1, TEMPLATE_MANEUVER_NOW);
+    assert_eq!(sp_n[0].2["arrow"], VoiceParamValue::enum_str("roundabout"));
+    assert!(
+        !sp_n[0].2.contains_key("exit_number"),
+        "exit_number must be omitted when unknown"
+    );
+}
+
+/// Item 7 (05 §5.1): even with an 80-char `trip_id`, every generated P1/P2 `utterance_token`
+/// is `1..=64` chars and strictly unique (never reused) across the session.
+#[test]
+fn utterance_tokens_stay_within_64_chars_and_unique_for_long_trip_id() {
+    use std::collections::BTreeSet;
+
+    let mut b = build_route(
+        1_000,
+        10,
+        None,
+        vec![
+            (0, 600, Arrow::Right, false),
+            (1, 1_000, Arrow::Arrive, false),
+        ],
+        vec![],
+    );
+    let long_trip = "trip-".to_owned() + &"x".repeat(80);
+    b.route_key.trip_id = long_trip.clone();
+    for leg in &mut b.legs {
+        for m in &mut leg.maneuvers {
+            m.id.route_key.trip_id = long_trip.clone();
+        }
+    }
+
+    let mut s = Session::new(SessionConfig::default());
+    let rk1 = commit_initial(&mut s, &b);
+    let mut seen = BTreeSet::new();
+
+    let mut check_tokens = |o: &TickOutput| {
+        for cmd in &o.voice_cmds {
+            let tok = match cmd {
+                VoiceCmd::Speak { token, .. } | VoiceCmd::SpeakContent { token, .. } => token,
+                VoiceCmd::Stop { token } => {
+                    assert!(
+                        !token.is_empty() && token.chars().count() <= 64,
+                        "stop token len={}: {token}",
+                        token.chars().count()
+                    );
+                    continue;
+                }
+            };
+            assert!(
+                !tok.is_empty() && tok.chars().count() <= 64,
+                "speak token len={}: {tok}",
+                tok.chars().count()
+            );
+            assert!(seen.insert(tok.clone()), "token reused in session: {tok}");
+        }
+    };
+
+    // P1 prepare -> P1 now -> P1 arrive
+    let o1 = tick(&mut s, 10_000, Some(fix_xy(&b, 10_000, 35_000, 0)), vec![]);
+    check_tokens(&o1);
+    let o2 = tick(&mut s, 11_000, Some(fix_xy(&b, 11_000, 53_000, 0)), vec![]);
+    check_tokens(&o2);
+    tick(&mut s, 12_000, Some(fix_xy(&b, 12_000, 65_000, 0)), vec![]);
+    tick(&mut s, 13_000, Some(fix_xy(&b, 13_000, 66_000, 0)), vec![]);
+    let o3 = tick(&mut s, 14_000, Some(fix_xy(&b, 14_000, 93_000, 0)), vec![]);
+    check_tokens(&o3);
+
+    // P1 route_changed on replacement with the same 85-char trip_id
+    let b2 = build_alt_route(&b, 1, 0, 15_000, vec![(0, 800, Arrow::Arrive)]);
+    s.issue_commit_for_test("r-long", rk1.clone());
+    s.route_commit(&RouteCommitRequest {
+        req_id: "r-long".into(),
+        expected_route_key: Some(rk1),
+        bundle: b2,
+    })
+    .unwrap();
+    let o4 = tick(&mut s, 15_000, None, vec![]);
+    check_tokens(&o4);
+    assert!(
+        seen.len() >= 4,
+        "expected >= 4 unique P1 tokens, got {}",
+        seen.len()
     );
 }

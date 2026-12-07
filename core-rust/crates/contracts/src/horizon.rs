@@ -23,10 +23,10 @@ pub struct RouteAnchor {
     pub along_route_cm: u32,
 }
 
-/// `Arrow` (04 §2). Unit variants are bare strings; `roundabout` is
-/// `{"roundabout": {"exit_number"?: u8}}` (serde's external tagging = the schema's oneOf).
+/// `Arrow` (04 §2 / §2.1 #6). All variants are bare snake_case strings; the optional
+/// roundabout exit number lives in `Maneuver.roundabout_exit_number`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 pub enum Arrow {
     Left,
     Right,
@@ -46,10 +46,7 @@ pub enum Arrow {
     ExitLeft,
     ExitRight,
     Exit,
-    Roundabout {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        exit_number: Option<u8>,
-    },
+    Roundabout,
     FerryBoard,
     FerryLeave,
     StraightDecision,
@@ -79,7 +76,7 @@ impl Arrow {
             Self::ExitLeft => "exit_left",
             Self::ExitRight => "exit_right",
             Self::Exit => "exit",
-            Self::Roundabout { .. } => "roundabout",
+            Self::Roundabout => "roundabout",
             Self::FerryBoard => "ferry_board",
             Self::FerryLeave => "ferry_leave",
             Self::StraightDecision => "straight_decision",
@@ -148,7 +145,7 @@ pub struct Evidence<T = serde_json::Value> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub observed_at: Option<serde_json::Value>,
+    pub observed_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,11 +192,15 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Evidence<T> {
                 let value = T::deserialize(r.value.unwrap()).map_err(D::Error::custom)?;
                 let source_ref =
                     String::deserialize(r.source_ref.unwrap()).map_err(D::Error::custom)?;
+                let observed_at = r
+                    .observed_at
+                    .map(|v| u64::deserialize(v).map_err(D::Error::custom))
+                    .transpose()?;
                 Ok(Evidence {
                     kind: EvidenceKind::Confirmed,
                     value: Some(value),
                     source_ref: Some(source_ref),
-                    observed_at: r.observed_at,
+                    observed_at,
                     rule_id: None,
                     source_refs: None,
                     reason: None,
@@ -252,9 +253,9 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Evidence<T> {
     }
 }
 
-/// `Maneuver` (04 §2). Normalized by C++ (04 §2.1); Rust only orders and selects them.
+/// `Maneuver` (04 §2 / §2.1). Normalized by C++ (04 §2.1); Rust only orders and selects them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ManeuverWire")]
 pub struct Maneuver {
     pub id: ManeuverId,
     pub anchor: RouteAnchor,
@@ -273,8 +274,87 @@ pub struct Maneuver {
     pub departure_width_mm: Evidence,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roundabout_leave_anchor: Option<RouteAnchor>,
-    /// TODO(schema-v1): Flag enum not defined.
+    /// Optional roundabout exit number (`>= 1`, 04 §2.1 #6). Valid only for `Arrow::Roundabout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roundabout_exit_number: Option<u8>,
+    /// Waypoint marker (04 §2.1 #5): `true` only on the last `Arrow::Arrive` maneuver of every
+    /// leg except the last leg; omitted (`false`) on the final destination and other maneuvers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via: bool,
+    /// Supplementary UI/voice flags (04 §2.3: left empty in Phase 1).
     pub advisory_flags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManeuverWire {
+    id: ManeuverId,
+    anchor: RouteAnchor,
+    arrow: Arrow,
+    #[serde(default)]
+    junction_name: Option<String>,
+    #[serde(default)]
+    road_name: Option<String>,
+    #[serde(default)]
+    route_ref: Option<String>,
+    side_of_traffic: SideOfTraffic,
+    crossing: Evidence<Crossing>,
+    approach_signal: Evidence<Signal>,
+    right_turn_protection: Evidence<Protection>,
+    approach_width_mm: Evidence,
+    departure_width_mm: Evidence,
+    #[serde(default)]
+    roundabout_leave_anchor: Option<RouteAnchor>,
+    #[serde(default)]
+    roundabout_exit_number: Option<u8>,
+    #[serde(default)]
+    via: Option<bool>,
+    advisory_flags: Vec<String>,
+}
+
+impl TryFrom<ManeuverWire> for Maneuver {
+    type Error = String;
+
+    fn try_from(w: ManeuverWire) -> Result<Self, Self::Error> {
+        let via = match w.via {
+            None => false,
+            Some(true) => {
+                if w.arrow != Arrow::Arrive {
+                    return Err("Maneuver.via=true requires arrow=\"arrive\"".into());
+                }
+                true
+            }
+            Some(false) => {
+                return Err("Maneuver.via must be true when present (omit for non-via)".into());
+            }
+        };
+        if let Some(exit) = w.roundabout_exit_number {
+            if exit == 0 {
+                return Err("Maneuver.roundabout_exit_number must be >= 1".into());
+            }
+            if w.arrow != Arrow::Roundabout {
+                return Err("Maneuver.roundabout_exit_number requires arrow=\"roundabout\"".into());
+            }
+        }
+        Ok(Self {
+            id: w.id,
+            anchor: w.anchor,
+            arrow: w.arrow,
+            junction_name: w.junction_name,
+            road_name: w.road_name,
+            route_ref: w.route_ref,
+            side_of_traffic: w.side_of_traffic,
+            crossing: w.crossing,
+            approach_signal: w.approach_signal,
+            right_turn_protection: w.right_turn_protection,
+            approach_width_mm: w.approach_width_mm,
+            departure_width_mm: w.departure_width_mm,
+            roundabout_leave_anchor: w.roundabout_leave_anchor,
+            roundabout_exit_number: w.roundabout_exit_number,
+            via,
+            advisory_flags: w.advisory_flags,
+        })
+    }
 }
 
 /// Japan only: `left` (04 §2 `side_of_traffic: left`).

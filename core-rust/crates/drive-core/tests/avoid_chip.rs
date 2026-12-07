@@ -1221,3 +1221,92 @@ fn avoid_search_cancelled_on_off_route_holds_slot_and_emits_no_evaluate_offer() 
         }
     );
 }
+
+/// 05 §3.2 (Item 4): dictionary phrases `"回避"` and `"回避して"` confirm an active
+/// `AvoidOffer` (just like `"はい"`), and are rejected with `NO_PENDING_TARGET` when no
+/// `AvoidOffer` is active.
+#[test]
+fn dictionary_avoid_yes_confirms_active_avoid_offer_and_rejects_when_idle() {
+    for phrase in ["回避", "回避して", "お願いします", "それで", "変更して"] {
+        let (mut s, _b, _offer) = offered();
+        let k = key(&s);
+        let o = tick(&mut s, 2_500, None, vec![asr(2_500, "dict", Some(phrase))]);
+        assert_eq!(
+            commits(&o),
+            vec![("r1".into(), k)],
+            "phrase {phrase:?} must confirm active AvoidOffer"
+        );
+    }
+
+    // Idle (no AvoidOffer): "回避" / "回避して" / "はい" emit no commit and log NO_PENDING_TARGET.
+    for phrase in ["回避", "回避して", "はい"] {
+        let b = main_line();
+        let mut s = session_with(&b, config());
+        tick(&mut s, 1_000, Some(fix_xy(&b, 1_000, 10_000, 0)), vec![]);
+        let o = tick(&mut s, 1_500, None, vec![asr(1_500, "dict", Some(phrase))]);
+        assert!(o.planner_cmds.is_empty(), "idle {phrase:?} must not commit");
+        assert!(
+            o.log.iter().any(|l| l.what == "dict_yes_no_target"
+                && l.detail.as_deref() == Some("NO_PENDING_TARGET")),
+            "idle {phrase:?} must log NO_PENDING_TARGET: {:?}",
+            o.log
+        );
+    }
+}
+
+/// 04 §2.2 / §2.3 (Item 8): entering an unknown-width residential road (`edges.flags & 16`
+/// with `departure_width_mm: unknown`) opens `next_complex_window` on the horizon, but is NOT
+/// an avoid-chip target and starts NO avoid-chip search even with look-ahead enabled.
+#[test]
+fn unknown_width_residential_opens_complex_window_without_starting_avoid_chip() {
+    let mut b = main_line();
+    // Make all maneuvers plain left turns (no right-turn or narrow avoid targets),
+    // and set maneuver 0's departing edge to EDGE_FLAG_RESIDENTIAL with unknown departure width.
+    for m in &mut b.legs[0].maneuvers {
+        if m.arrow != contracts::horizon::Arrow::Arrive {
+            m.arrow = contracts::horizon::Arrow::Left;
+            m.crossing = serde_json::from_value(
+                json!({"kind":"confirmed","value":"no_crossing","source_ref":"t"}),
+            )
+            .unwrap();
+            m.approach_signal = serde_json::from_value(
+                json!({"kind":"confirmed","value":"present","source_ref":"t"}),
+            )
+            .unwrap();
+            m.right_turn_protection = serde_json::from_value(
+                json!({"kind":"confirmed","value":"protected","source_ref":"t"}),
+            )
+            .unwrap();
+            m.departure_width_mm =
+                serde_json::from_value(json!({"kind":"confirmed","value":7000,"source_ref":"t"}))
+                    .unwrap();
+        }
+    }
+    b.legs[0].maneuvers[0].departure_width_mm =
+        serde_json::from_value(json!({"kind":"unknown","reason":"missing"})).unwrap();
+    // Mark all edges starting at or after maneuver 0's anchor (150_000 cm) with EDGE_FLAG_RESIDENTIAL.
+    let anchor_0 = b.legs[0].maneuvers[0].anchor.along_route_cm;
+    let mut cum_len = 0u32;
+    for e in &mut b.legs[0].edges {
+        let edge_end = cum_len + e.length_cm;
+        if edge_end > anchor_0 {
+            e.flags |= contracts::route::EDGE_FLAG_RESIDENTIAL;
+        }
+        cum_len = edge_end;
+    }
+
+    let mut s = session_with(&b, config()); // avoid_chip_lookahead = true
+                                            // Approach within 120 s of maneuver 0 (at 1500 m, vehicle at 600 m -> ~60 s ahead):
+    let o = tick(&mut s, 1_000, Some(fix_xy(&b, 1_000, 60_000, 0)), vec![]);
+    let h = o.horizon.as_ref().expect("horizon");
+    assert!(
+        h.next_complex_window.is_some(),
+        "unknown-width residential departure must open next_complex_window"
+    );
+    assert!(
+        starts(&o, SearchPriority::AvoidChip).is_empty(),
+        "unknown-width residential road must NOT start an avoid-chip search: {:?}",
+        o.planner_cmds
+    );
+    assert_eq!(*s.avoid_state(), AvoidState::Idle);
+}
