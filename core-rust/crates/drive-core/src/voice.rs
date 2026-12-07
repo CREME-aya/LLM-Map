@@ -39,6 +39,24 @@ pub const TEMPLATE_MANEUVER_NOW: &str = "maneuver_now";
 pub const TEMPLATE_ARRIVE: &str = "arrive";
 pub const TEMPLATE_ROUTE_CHANGED: &str = "route_changed";
 
+/// Canonical P2 template IDs (05 §5.1).
+pub const TEMPLATE_AVOID_CHIP: &str = "avoid_chip";
+pub const TEMPLATE_OVERRIDE_CONFIRM: &str = "override_confirm";
+pub const TEMPLATE_OVERRIDE_NO_ROUTE: &str = "override_no_route";
+pub const TEMPLATE_UNDO_UNAVAILABLE: &str = "undo_unavailable";
+
+/// All canonical fixed-template IDs defined in 05 §5.1.
+pub const CANONICAL_TEMPLATE_IDS: &[&str] = &[
+    TEMPLATE_MANEUVER_PREPARE,
+    TEMPLATE_MANEUVER_NOW,
+    TEMPLATE_ARRIVE,
+    TEMPLATE_ROUTE_CHANGED,
+    TEMPLATE_AVOID_CHIP,
+    TEMPLATE_OVERRIDE_CONFIRM,
+    TEMPLATE_OVERRIDE_NO_ROUTE,
+    TEMPLATE_UNDO_UNAVAILABLE,
+];
+
 /// Why a route replacement (`dc_route_commit`) occurred (05 §5.1 `route_changed.reason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RouteChangeReason {
@@ -163,6 +181,18 @@ pub fn p1_token_route_revision(token: &str) -> Option<u64> {
     Some(route_revision)
 }
 
+/// Parses the `route_revision` encoded in any P2 token
+/// (`p2:{trip_id}:{route_rev}:{template_id}:{gen}`).
+pub fn p2_token_route_revision(token: &str) -> Option<u64> {
+    let rest = token.strip_prefix("p2:")?;
+    let mut parts = rest.rsplitn(4, ':');
+    let _generation: u64 = parts.next()?.parse().ok()?;
+    let _template_id = parts.next()?;
+    let route_revision: u64 = parts.next()?.parse().ok()?;
+    let _trip_id = parts.next()?;
+    Some(route_revision)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveUtterance {
     token: String,
@@ -206,6 +236,11 @@ impl VoiceScheduler {
             active_p2: Vec::new(),
             next_p1_wake_ms: None,
         }
+    }
+
+    /// Current committed route revision tracked by the voice scheduler.
+    pub fn route_revision(&self) -> Option<u64> {
+        self.route_revision
     }
 
     /// `dc_session_new` with `resume`: adopts the resumed route's revision without emitting
@@ -296,6 +331,23 @@ impl VoiceScheduler {
             dispatched: false,
         });
         token
+    }
+
+    /// Stop a specific active P2 utterance (e.g. when its confirmation or avoid chip is
+    /// dismissed, expired, cancelled, superseded, or consented).
+    /// Dispatched utterances receive `Stop`; un-dispatched utterances queued in `pending_voice`
+    /// are removed so they are never spoken.
+    pub fn stop_p2(&mut self, token: &str, pending_voice: &mut Vec<VoiceCmd>) -> bool {
+        let Some(pos) = self.active_p2.iter().position(|u| u.token == token) else {
+            return false;
+        };
+        let u = self.active_p2.remove(pos);
+        if u.dispatched {
+            pending_voice.push(VoiceCmd::Stop { token: u.token });
+        } else {
+            remove_unsent_speak(pending_voice, &u.token);
+        }
+        true
     }
 
     /// Preempt active P2 utterances when P1 is speaking on this tick (05 §5: P1 > P2 > P3).
@@ -674,5 +726,9 @@ mod tests {
         let rc = "p1:trip:a:b:3:8:route_changed:undo:10";
         assert!(parse_p1_maneuver_token(rc).is_none());
         assert_eq!(p1_token_route_revision(rc), Some(8));
+
+        let p2 = "p2:trip:a:b:12:avoid_chip:15";
+        assert_eq!(p2_token_route_revision(p2), Some(12));
+        assert_eq!(p2_token_route_revision(rc), None);
     }
 }

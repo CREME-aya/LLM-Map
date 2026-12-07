@@ -13,7 +13,10 @@ use crate::planner::{
 };
 use crate::rank;
 use crate::route::LoadedRoute;
-use crate::voice::{RouteChangeReason, VoiceConfig, VoiceScheduler};
+use crate::voice::{
+    ms_to_signed_s, RouteChangeReason, VoiceConfig, VoiceScheduler, TEMPLATE_AVOID_CHIP,
+    TEMPLATE_OVERRIDE_CONFIRM,
+};
 use contracts::facts::{AvoidDeclineReason, AvoidOfferEvalRequest, AvoidOfferEvalResult};
 use contracts::horizon::{HorizonStatus, ManeuverHorizon, ManeuverId, UPCOMING_MAX};
 use contracts::override_types::{
@@ -30,7 +33,7 @@ use contracts::route::{RouteCommitRequest, RouteCommitResult, SessionResume};
 use contracts::tick::{
     DismissReason, DistanceClass, EventBody, Fix, LogEvent, PlannerCmd, SaveForLaterReason,
     SearchPriority, TapAction, TextClass, ThermalStatus, TickInput, TickOutput, UiCmd, VoiceCmd,
-    VoicePriority,
+    VoiceParamValue, VoicePriority,
 };
 use contracts::{ErrorCode, RouteKey};
 use serde::Deserialize;
@@ -80,6 +83,10 @@ pub struct SessionConfig {
     pub avoid_trigger_eta_ms: u64,
     /// "戻して" window after consent (ms; 04 §4.3 item 3: 5 s).
     pub avoid_undo_window_ms: u64,
+    /// "到達約 60 秒前" P2 `avoid_chip` preannouncement lead time (ms; 04 §4.3 / 05 §5.1, provisional).
+    pub avoid_voice_lead_ms: u64,
+    /// Maximum P2 `avoid_chip` voice preannouncements per trip (5; 04 §4.3 / 05 §5.1 / 07 §1, provisional).
+    pub avoid_voice_max_per_trip: u32,
     /// Soft-mode / drive-start speed threshold (cm/s; 07 §1: 8 km/h = 222 cm/s, provisional).
     pub drive_start_speed_cm_s: u32,
     /// Continuous duration at `>= drive_start_speed_cm_s` before drive-start closes the plan
@@ -138,6 +145,8 @@ impl Default for SessionConfig {
             avoid_deadline_before_ms: v.deadline_before_ms,
             avoid_trigger_eta_ms: v.trigger_eta_ms,
             avoid_undo_window_ms: v.undo_window_ms,
+            avoid_voice_lead_ms: v.voice_lead_ms,
+            avoid_voice_max_per_trip: v.voice_max_per_trip,
             drive_start_speed_cm_s: 222,
             drive_start_hold_ms: 3_000,
             p3_corridor_far_cm: h.corridor_far_cm,
@@ -208,6 +217,8 @@ impl SessionConfig {
             deadline_before_ms: self.avoid_deadline_before_ms,
             trigger_eta_ms: self.avoid_trigger_eta_ms,
             undo_window_ms: self.avoid_undo_window_ms,
+            voice_lead_ms: self.avoid_voice_lead_ms,
+            voice_max_per_trip: self.avoid_voice_max_per_trip,
         }
     }
 
@@ -336,6 +347,8 @@ pub enum OverrideState {
     Confirming {
         req_id: String,
         target: OverrideTarget,
+        /// Utterance token of P2 `override_confirm` emitted alongside `show_confirm`.
+        voice_token: Option<String>,
     },
 }
 
@@ -384,6 +397,12 @@ pub struct Session {
     avoid: AvoidState,
     /// Maneuvers of the current route an avoid chip was tried for (once each).
     avoid_tried: Vec<ManeuverId>,
+    /// Number of P2 `avoid_chip` preannouncements emitted in this session/trip (persists
+    /// across reroute / avoid / override / undo commits; capped at `avoid_cfg.voice_max_per_trip`).
+    avoid_voice_count: u32,
+    /// Earliest future monotonic instant when the current `AvoidState::Offered` reaches its
+    /// 60 s voice preannouncement lead time (for `next_wake_mono_ms`).
+    avoid_voice_wake_ms: Option<u64>,
     /// Pending L3 override route search / confirmation state (03 §4.2).
     override_state: OverrideState,
     /// Active L3 weights and detour applied to the session (updated on override commit / undo).
@@ -468,6 +487,8 @@ impl Session {
             detour: DetourPolicy::default(),
             avoid: AvoidState::Idle,
             avoid_tried: Vec::new(),
+            avoid_voice_count: 0,
+            avoid_voice_wake_ms: None,
             override_state: OverrideState::Idle,
             active_l3_weights: Weights::default(),
             active_detour: Detour::Standard,
@@ -719,6 +740,11 @@ impl Session {
         &self.avoid
     }
 
+    /// Number of P2 `avoid_chip` voice preannouncements spoken in this trip (04 §4.3, 05 §5.1).
+    pub fn avoid_voice_count(&self) -> u32 {
+        self.avoid_voice_count
+    }
+
     /// The pending L3 override state (03 §4.2).
     pub fn override_state(&self) -> &OverrideState {
         &self.override_state
@@ -794,27 +820,48 @@ impl Session {
         &self.undo
     }
 
+    fn stop_p2_if_active(&mut self, token: Option<&str>) {
+        if let Some(tok) = token {
+            self.voice.stop_p2(tok, &mut self.pending_voice);
+        }
+    }
+
     /// A new route: the chip of the old one is gone (`dismiss{route_changed}` with the next
     /// tick when it was shown) and every maneuver may be tried again.
     fn reset_avoid(&mut self) {
-        if let Some((_, offer)) = self.avoid.offer() {
+        let mut stop_tok = None;
+        if let AvoidState::Offered {
+            offer, voice_token, ..
+        } = &self.avoid
+        {
             self.pending_ui.push(UiCmd::Dismiss {
                 target_id: offer.offer_id.clone(),
                 reason: DismissReason::RouteChanged,
             });
+            stop_tok = voice_token.clone();
         }
+        self.stop_p2_if_active(stop_tok.as_deref());
         self.avoid = AvoidState::Idle;
         self.avoid_tried.clear();
+        self.avoid_voice_wake_ms = None;
     }
 
     /// A new route: any pending override confirmation is dismissed (`dismiss{route_changed}`).
     fn reset_override(&mut self) {
-        if let OverrideState::Confirming { target, .. } = &self.override_state {
+        let mut stop_tok = None;
+        if let OverrideState::Confirming {
+            target,
+            voice_token,
+            ..
+        } = &self.override_state
+        {
             self.pending_ui.push(UiCmd::Dismiss {
                 target_id: target.override_id.clone(),
                 reason: DismissReason::RouteChanged,
             });
+            stop_tok = voice_token.clone();
         }
+        self.stop_p2_if_active(stop_tok.as_deref());
         self.override_state = OverrideState::Idle;
     }
 
@@ -1477,7 +1524,7 @@ impl Session {
                     // Consent to the confirmation / offer on screen only (03 §4.2, 04 §4.3).
                     // If `asr_started` recorded the proposal active at speech start, consent
                     // never transfers to a proposal that replaced it or appeared afterwards.
-                    if let OverrideState::Confirming { req_id, target } = &self.override_state {
+                    if let OverrideState::Confirming { req_id, target, .. } = &self.override_state {
                         if let Some(expected) = &captured {
                             if expected.as_deref() != Some(target.override_id.as_str()) {
                                 extra_log.push(log_req(
@@ -1612,6 +1659,12 @@ impl Session {
                 &mut extra_log,
             );
         }
+        let has_p0_or_p1_speak = has_maneuver_p1_speak
+            || self
+                .pending_voice
+                .iter()
+                .any(|c| matches!(c.priority(), Some(VoicePriority::P0 | VoicePriority::P1)));
+        self.avoid_voice_step(now, has_p0_or_p1_speak, &mut extra_log);
         let mut p3_voice = Vec::new();
         self.history_step(
             now,
@@ -1813,9 +1866,15 @@ impl Session {
     /// confirm or avoid offer, or triggers the 5 s undo (`try_undo`). Never stops P3 history
     /// commentary.
     fn on_dict_cxl(&mut self, now: u64, at: u64, fx: &mut Effects, log: &mut Vec<LogEvent>) {
-        if let OverrideState::Confirming { req_id, target } = &self.override_state {
+        if let OverrideState::Confirming {
+            req_id,
+            target,
+            voice_token,
+        } = &self.override_state
+        {
             let override_id = target.override_id.clone();
             let req_id = req_id.clone();
+            let stop_tok = voice_token.clone();
             fx.ui_cmds.push(UiCmd::Dismiss {
                 target_id: override_id.clone(),
                 reason: DismissReason::Cancelled,
@@ -1826,18 +1885,28 @@ impl Session {
                 &req_id,
                 &override_id,
             ));
+            self.stop_p2_if_active(stop_tok.as_deref());
             self.override_state = OverrideState::Idle;
             return;
         }
-        if let AvoidState::Offered { req_id, offer, .. } = &self.avoid {
+        if let AvoidState::Offered {
+            req_id,
+            offer,
+            voice_token,
+            ..
+        } = &self.avoid
+        {
             let offer_id = offer.offer_id.clone();
             let req_id = req_id.clone();
+            let stop_tok = voice_token.clone();
             fx.ui_cmds.push(UiCmd::Dismiss {
                 target_id: offer_id.clone(),
                 reason: DismissReason::Cancelled,
             });
             log.push(log_req(at, "avoid_offer_cancelled", &req_id, &offer_id));
+            self.stop_p2_if_active(stop_tok.as_deref());
             self.avoid = AvoidState::Idle;
+            self.avoid_voice_wake_ms = None;
             return;
         }
         if !matches!(self.undo, UndoState::None) {
@@ -1904,7 +1973,12 @@ impl Session {
         fx: &mut Effects,
         log: &mut Vec<LogEvent>,
     ) {
-        let OverrideState::Confirming { req_id, target } = &self.override_state else {
+        let OverrideState::Confirming {
+            req_id,
+            target,
+            voice_token,
+        } = &self.override_state
+        else {
             return;
         };
         let refused = if target.is_expired(at) || target.is_expired(now) {
@@ -1920,6 +1994,7 @@ impl Session {
             log.push(log_req(at, "override_consent_refused", req_id, why));
             return;
         }
+        let stop_tok = voice_token.clone();
         let undo_req_id = avoid::undo_req_id(req_id);
         fx.planner_cmds.push(PlannerCmd::Commit {
             req_id: req_id.clone(),
@@ -1957,6 +2032,7 @@ impl Session {
             consent_at_mono_ms: at,
             override_meta: Some(override_meta),
         });
+        self.stop_p2_if_active(stop_tok.as_deref());
         self.override_state = OverrideState::Idle;
     }
 
@@ -2017,12 +2093,20 @@ impl Session {
                 } else {
                     DismissReason::RouteChanged
                 };
-                if let OverrideState::Confirming { target, .. } = &self.override_state {
+                let mut stop_tok = None;
+                if let OverrideState::Confirming {
+                    target,
+                    voice_token,
+                    ..
+                } = &self.override_state
+                {
                     fx.ui_cmds.push(UiCmd::Dismiss {
                         target_id: target.override_id.clone(),
                         reason,
                     });
+                    stop_tok = voice_token.clone();
                 }
+                self.stop_p2_if_active(stop_tok.as_deref());
                 let what = if expired {
                     "override_expired"
                 } else {
@@ -2111,6 +2195,8 @@ impl Session {
             req_id,
             target,
             offer,
+            voice_token,
+            ..
         } = &self.avoid
         else {
             return;
@@ -2128,6 +2214,7 @@ impl Session {
             log.push(log_req(at, "avoid_consent_refused", req_id, why));
             return;
         }
+        let stop_tok = voice_token.clone();
         let undo_req_id = avoid::undo_req_id(req_id);
         fx.planner_cmds.push(PlannerCmd::Commit {
             req_id: req_id.clone(),
@@ -2149,7 +2236,9 @@ impl Session {
             consent_at_mono_ms: at,
             override_meta: None,
         });
+        self.stop_p2_if_active(stop_tok.as_deref());
         self.avoid = AvoidState::Idle;
+        self.avoid_voice_wake_ms = None;
     }
 
     /// The avoid search outlived its compute budget (1.5 s, 04 §4.3 item 1): `cancel` once.
@@ -2205,12 +2294,18 @@ impl Session {
                 } else {
                     DismissReason::RouteChanged
                 };
-                if let Some((_, offer)) = self.avoid.offer() {
+                let mut stop_tok = None;
+                if let AvoidState::Offered {
+                    offer, voice_token, ..
+                } = &self.avoid
+                {
                     fx.ui_cmds.push(UiCmd::Dismiss {
                         target_id: offer.offer_id.clone(),
                         reason,
                     });
+                    stop_tok = voice_token.clone();
                 }
+                self.stop_p2_if_active(stop_tok.as_deref());
                 let what = if expired {
                     "deadline_passed"
                 } else {
@@ -2218,6 +2313,7 @@ impl Session {
                 };
                 log.push(log_at(now, "avoid_withdrawn", Some(what.to_owned())));
                 self.avoid = AvoidState::Idle;
+                self.avoid_voice_wake_ms = None;
             }
         }
         if !self.avoid_cfg.enabled
@@ -2293,6 +2389,143 @@ impl Session {
         }
     }
 
+    /// P2 `avoid_chip` voice preannouncement (04 §4.3, 05 §5.1):
+    /// fires once per `AvoidState::Offered` at about 60 s (`avoid_cfg.voice_lead_ms`, using
+    /// `eta_range.earliest`) before the target branch, strictly before `deadline_mono_ms`
+    /// (20 s before branch), capped at `avoid_cfg.voice_max_per_trip` (5) per session/trip.
+    /// Schedules `avoid_voice_wake_ms` for `next_wake_mono_ms` when still earlier than 60 s.
+    fn avoid_voice_step(&mut self, now: u64, has_p0_or_p1_speak: bool, log: &mut Vec<LogEvent>) {
+        self.avoid_voice_wake_ms = None;
+        if self.avoid_voice_count >= self.avoid_cfg.voice_max_per_trip {
+            return;
+        }
+        if self.horizon_status(now) != Some(HorizonStatus::Tracking) {
+            return;
+        }
+        let (Some(route), Some(progress)) = (self.route.as_ref(), self.aligner.progress_cm())
+        else {
+            return;
+        };
+        let (
+            target_maneuver_id,
+            target_route_key,
+            deadline_mono_ms,
+            target_kind,
+            delta_eta_ms,
+            offer_id,
+        ) = match &self.avoid {
+            AvoidState::Offered {
+                target,
+                offer,
+                voice_spoken: false,
+                ..
+            } => (
+                target.maneuver_id.clone(),
+                target.route_key.clone(),
+                target.deadline_mono_ms,
+                target.kind,
+                offer.delta_eta_ms,
+                offer.offer_id.clone(),
+            ),
+            _ => return,
+        };
+        if now >= deadline_mono_ms {
+            return;
+        }
+        if self.current_route_key.as_ref() != Some(&target_route_key)
+            || self.voice.route_revision() != Some(target_route_key.route_revision.0)
+        {
+            return;
+        }
+        let first_unpassed = self.frames.first_unpassed(route);
+        let Some(m_idx) = route
+            .maneuvers
+            .iter()
+            .position(|m| m.id == target_maneuver_id)
+        else {
+            return;
+        };
+        if m_idx < first_unpassed {
+            return;
+        }
+        let anchor_along_cm = route.maneuvers[m_idx].anchor.along_route_cm;
+        if progress > anchor_along_cm {
+            return;
+        }
+        let sampled = self.last_fix_at.unwrap_or(now);
+        let current = route.time_at(progress);
+        let earliest = u64::from(
+            eta_range(route, anchor_along_cm, current, self.frames.eta_factors()).earliest,
+        );
+        let announce_at = sampled
+            .saturating_add(earliest)
+            .saturating_sub(self.avoid_cfg.voice_lead_ms);
+        if now < announce_at {
+            if announce_at < deadline_mono_ms {
+                self.avoid_voice_wake_ms = Some(announce_at);
+            }
+            return;
+        }
+        if has_p0_or_p1_speak {
+            log.push(log_at(
+                now,
+                "avoid_voice_deferred_by_p1",
+                Some(format!("offer_id={offer_id}")),
+            ));
+            return;
+        }
+        let delta_eta_s = ms_to_signed_s(delta_eta_ms);
+        let mut params = BTreeMap::new();
+        params.insert("delta_eta_s".to_owned(), VoiceParamValue::from(delta_eta_s));
+        params.insert(
+            "target_kind".to_owned(),
+            VoiceParamValue::enum_str(target_kind.as_str()),
+        );
+        let token = self.voice.emit_p2(
+            Some(&target_route_key),
+            TEMPLATE_AVOID_CHIP,
+            params,
+            &mut self.pending_voice,
+        );
+        self.history.note_p2_token(&token);
+        if let AvoidState::Offered {
+            voice_spoken,
+            voice_token,
+            ..
+        } = &mut self.avoid
+        {
+            *voice_spoken = true;
+            *voice_token = Some(token);
+        }
+        self.avoid_voice_count = self.avoid_voice_count.saturating_add(1);
+        log.push(log_at(
+            now,
+            "p2_avoid_chip_speak",
+            Some(format!(
+                "offer_id={offer_id} delta_eta_s={delta_eta_s} target_kind={} count={}/{} rev={}",
+                target_kind.as_str(),
+                self.avoid_voice_count,
+                self.avoid_cfg.voice_max_per_trip,
+                target_route_key.route_revision.0,
+            )),
+        ));
+    }
+
+    fn avoid_voice_wake(&self, now: u64) -> Option<u64> {
+        if matches!(
+            self.avoid,
+            AvoidState::Offered {
+                voice_spoken: false,
+                ..
+            }
+        ) && self.avoid_voice_count < self.avoid_cfg.voice_max_per_trip
+        {
+            self.avoid_voice_wake_ms.filter(|&t| t > now)
+        } else {
+            None
+        }
+    }
+
     /// `dc_avoid_offer_eval(s, {req_id, now_mono_ms, alt_facts, base_facts})` (02 §2.1 #11,
     /// 03 §4.2): evaluates a waiting avoid-chip or L3 override search result from
     /// `evaluate_offer`.
@@ -2325,6 +2558,11 @@ impl Session {
         else {
             unreachable!("checked above");
         };
+        if self.current_route_key.as_ref() != Some(&target.route_key)
+            || self.voice.route_revision() != Some(target.route_key.route_revision.0)
+        {
+            return declined(AvoidDeclineReason::NoPendingResult);
+        }
         if self.horizon_status(now) != Some(HorizonStatus::Tracking) {
             return declined(AvoidDeclineReason::NotTracking);
         }
@@ -2345,6 +2583,8 @@ impl Session {
                     req_id,
                     target,
                     offer: offer.clone(),
+                    voice_spoken: false,
+                    voice_token: None,
                 };
                 AvoidOfferEvalResult::Offered { avoid_offer: offer }
             }
@@ -2362,6 +2602,13 @@ impl Session {
         else {
             unreachable!("checked by caller");
         };
+        if self.current_route_key.as_ref() != Some(&target.route_key)
+            || self.voice.route_revision() != Some(target.route_key.route_revision.0)
+        {
+            return AvoidOfferEvalResult::Declined {
+                reason: AvoidDeclineReason::NoPendingResult,
+            };
+        }
         if self.horizon_status(now) != Some(HorizonStatus::Tracking) {
             return AvoidOfferEvalResult::Declined {
                 reason: AvoidDeclineReason::NotTracking,
@@ -2435,6 +2682,7 @@ impl Session {
         let delta_eta_ms = i64::try_from(req.alt_facts.eta_ms)
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(req.base_facts.eta_ms).unwrap_or(i64::MAX));
+        let delta_eta_s = ms_to_signed_s(delta_eta_ms);
         let confirm_screen_id = target.confirm_screen_id.clone();
         let override_id = target.override_id.clone();
         let expires_at_mono_ms = target.expires_at_mono_ms;
@@ -2443,15 +2691,25 @@ impl Session {
             override_id: override_id.clone(),
             expires_at_mono_ms,
         });
+        let mut voice_params = BTreeMap::new();
+        voice_params.insert("delta_eta_s".to_owned(), VoiceParamValue::from(delta_eta_s));
+        let voice_token = self.voice.emit_p2(
+            Some(&target.route_key),
+            TEMPLATE_OVERRIDE_CONFIRM,
+            voice_params,
+            &mut self.pending_voice,
+        );
+        self.history.note_p2_token(&voice_token);
         self.pending_log.push(log_req(
             now,
             "override_confirm_offered",
             &req_id,
-            &format!("{override_id} improvement_ms={improvement_ms}"),
+            &format!("{override_id} improvement_ms={improvement_ms} delta_eta_s={delta_eta_s}"),
         ));
         self.override_state = OverrideState::Confirming {
             req_id: req_id.clone(),
             target,
+            voice_token: Some(voice_token),
         };
         AvoidOfferEvalResult::OverrideOffered {
             confirm_screen_id,
@@ -2672,6 +2930,7 @@ impl Session {
         let next_wake_mono_ms = [
             self.planner.next_wake(),
             self.avoid.target().map(|t| t.deadline_mono_ms),
+            self.avoid_voice_wake(now),
             match &self.avoid {
                 AvoidState::Searching {
                     budget_deadline_mono_ms,
@@ -2803,12 +3062,18 @@ impl Session {
         at: u64,
         pending_offer_id: Option<&str>,
     ) -> Option<ValidateOverrideResult> {
-        if let OverrideState::Confirming { req_id, target } = &self.override_state {
+        if let OverrideState::Confirming {
+            req_id,
+            target,
+            voice_token,
+        } = &self.override_state
+        {
             if pending_offer_id
                 .is_none_or(|p| p == target.override_id || p == target.confirm_screen_id)
             {
                 let override_id = target.override_id.clone();
                 let req_id = req_id.clone();
+                let stop_tok = voice_token.clone();
                 self.pending_ui.push(UiCmd::Dismiss {
                     target_id: override_id.clone(),
                     reason: DismissReason::Cancelled,
@@ -2819,21 +3084,31 @@ impl Session {
                     &req_id,
                     &override_id,
                 ));
+                self.stop_p2_if_active(stop_tok.as_deref());
                 self.override_state = OverrideState::Idle;
                 return Some(ValidateOverrideResult::Undone { req_id });
             }
         }
-        if let AvoidState::Offered { req_id, offer, .. } = &self.avoid {
+        if let AvoidState::Offered {
+            req_id,
+            offer,
+            voice_token,
+            ..
+        } = &self.avoid
+        {
             if pending_offer_id.is_none_or(|p| p == offer.offer_id) {
                 let offer_id = offer.offer_id.clone();
                 let req_id = req_id.clone();
+                let stop_tok = voice_token.clone();
                 self.pending_ui.push(UiCmd::Dismiss {
                     target_id: offer_id.clone(),
                     reason: DismissReason::Cancelled,
                 });
                 self.pending_log
                     .push(log_req(at, "avoid_offer_cancelled", &req_id, &offer_id));
+                self.stop_p2_if_active(stop_tok.as_deref());
                 self.avoid = AvoidState::Idle;
+                self.avoid_voice_wake_ms = None;
                 return Some(ValidateOverrideResult::Undone { req_id });
             }
         }
@@ -3046,11 +3321,16 @@ impl Session {
         if needs_route_search {
             // Supersede any previous pending override (consent never carries over, ADR-0007).
             match std::mem::replace(&mut self.override_state, OverrideState::Idle) {
-                OverrideState::Confirming { target, .. } => {
+                OverrideState::Confirming {
+                    target,
+                    voice_token,
+                    ..
+                } => {
                     self.pending_ui.push(UiCmd::Dismiss {
                         target_id: target.override_id,
                         reason: DismissReason::Superseded,
                     });
+                    self.stop_p2_if_active(voice_token.as_deref());
                 }
                 OverrideState::Searching { req_id, .. } => {
                     let mut fx = Effects::default();
