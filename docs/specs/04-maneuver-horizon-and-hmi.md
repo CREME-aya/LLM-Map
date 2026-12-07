@@ -16,20 +16,21 @@
 
 ```text
 MonoMs      = u64          // 単調時刻（ミリ秒）。JSON では整数（number）
+UnixS       = u64          // UTC の UNIX 秒（壁時計）。JSON では整数（number）。MonoMs と混ぜない
 U64Str      = u64          // JSON では十進文字列。OSM / Valhalla 由来の ID・revision など Web に渡りうる値だけ
 
 RouteKey    = { trip_id, trip_revision: U64Str, route_revision: U64Str, graph_version }
 ManeuverId  = { route_key, leg_index: u32, ordinal: u32 }
 RouteAnchor = { leg_index: u32, leg_shape_index: u32, along_route_cm: u32 }   // u32 cm で最大約 42,900 km
 
-Evidence<T> = confirmed { value: T, source_ref, observed_at? }
+Evidence<T> = confirmed { value: T, source_ref, observed_at?: UnixS }
             | inferred  { value: T, rule_id, source_refs[] }
             | unknown   { reason: missing | conflict | direction_unclear | version_mismatch }
 
 Arrow       = left | right | slight_left | slight_right | sharp_left | sharp_right
             | u_turn_left | u_turn_right | keep_left | keep_right | fork_left | fork_right
             | merge_left | merge_right | merge | exit_left | exit_right | exit
-            | roundabout { exit_number?: u8 } | ferry_board | ferry_leave
+            | roundabout | ferry_board | ferry_leave
             | straight_decision | arrive | generic
 
 Crossing    = not_applicable | across_oncoming | no_crossing
@@ -50,6 +51,7 @@ Maneuver = {
   approach_width_mm: Evidence<u32>,
   departure_width_mm: Evidence<u32>,
   roundabout_leave_anchor?: RouteAnchor,
+  roundabout_exit_number?: u8, // 1..=255。arrow が roundabout のときのみ（不明時は省略）
   advisory_flags: [Flag]
 }
 
@@ -113,7 +115,7 @@ PassedRef   = { ref, maneuver_id: ManeuverId, passed_at_mono_ms: MonoMs, passed_
 ### 2.3 フラグ・根拠の時刻・回避の評価結果の一覧（暫定）
 - **`edges.flags`（`route_bundle`、ビット）**：`1` トンネル / `2` 高速（都市か高速かの判定、§2.2）/ `4` 有料 / `8` フェリー / `16` 生活道路（`highway=residential` / `unclassified`、幅不明の扱いは §2.2）。`32` 以上は予約で、使うときはここに足してから schema・パイプライン・C++ に足す。知らないビットが立っていたら `E_SCHEMA`。
 - **`Maneuver.advisory_flags`**（画面・音声の補足）：Phase 1 は空のままにし、値を足すときはここに列挙してから使う（今は `edges.flags` と §2.2 の分類で足りるため）。
-- **`Evidence.observed_at`**：`confirmed` の根拠が現地で確かめられた時刻。**UNIX 秒の整数**（UTC）で任意。単調時刻ではない（端末をまたいで持ち越すデータのため、[03 §5](03-routing-and-two-layer-control.md)「時刻の種類」）。
+- **`Evidence.observed_at`**：`confirmed` の根拠が現地で確かめられた時刻。型は **`UnixS`（`u64`、UTC の UNIX 秒、JSON では非負整数）** で任意（`inferred` / `unknown` には付けない）。単調時刻（`MonoMs`）ではない（端末をまたいで持ち越すデータのため、[03 §5](03-routing-and-two-layer-control.md)「時刻の種類」）。
 - **回避の評価で提案を作らなかった理由**（`dc_avoid_offer_eval` の結果。§4.3、[03 §4.2](03-routing-and-two-layer-control.md)）：
 
 | 理由 | いつ |
@@ -132,7 +134,7 @@ PassedRef   = { ref, maneuver_id: ManeuverId, passed_at_mono_ms: MonoMs, passed_
 ---
 
 5. **経由地（leg の途中の停車地）の印（暫定）**：経由地は leg の境目。最後の leg 以外の leg の最後の操作は `arrow: "arrive"` に `via: true` を付けて表す（目的地は `via` なし）。連続分岐のまとめ（`group_id`）は leg をまたがない。音声は経由地でも `arrive`（[05 §5.1](05-inference-tier-and-audio.md)）を使い、`params.stop` に `via` か `destination`（列挙の文字列）を入れる。
-6. **ロータリーの出口番号（暫定）**：`arrow` は `roundabout` のまま、番号は別の任意フィールド `roundabout_exit_number`（1 以上の整数）で持つ。C++ が Valhalla の出口の数え方から入れ、分からないときは入れない（番号を補完しない、上の 3）。音声は `params.exit_number`（任意）で、無いときは番号を言わない。
+6. **ロータリーの出口番号（暫定）**：`arrow` は `roundabout` のまま、番号は別の任意フィールド `roundabout_exit_number`（`u8`、`1..=255`）で持つ（`arrow` が `roundabout` のときのみ指定でき、`0` や `roundabout` 以外への指定は拒否）。C++ が Valhalla の出口の数え方から入れ、分からないときは入れない（番号を補完しない、上の 3）。音声は `params.exit_number`（任意、`1..=255` の整数）で、無いときは番号を言わない。
 
 ### 2.2 交差点の分類と `next_complex_window`
 - **分類は新しい列挙を作らず、`Maneuver` の根拠（`crossing` / `approach_signal` / `right_turn_protection` / 幅の `Evidence`）から Rust の関数で求める**（同じ事実を 2 か所に持たない）。分類名は `CandidateFacts.counts` に合わせる：`right_unprotected` / `right_signal_unknown_protection` / `right_signal_unknown` / `right_protected` / `right_entry` / `merge` / `narrow`。
