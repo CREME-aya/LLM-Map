@@ -16,6 +16,9 @@
 //! - Arbitration & revision safety (05 §5, Gate 7):
 //!   - Every P1 utterance token encodes `{route_key (incl. route_revision), event_id, generation}`.
 //!   - P1 preempts active P2/P3 (`Stop` emitted before `Speak`).
+//!   - Active phone calls (`call_state.active`) and lost audio focus
+//!     (`audio_focus_lost`..`audio_focus_gained`) suppress new P2 utterances and `Stop` active P2
+//!     utterances (matching P3; P1 is unaffected).
 //!   - Route change stops active utterances from the old revision and clears un-spoken state so
 //!     old revisions produce zero speech.
 //!   - Deduplicated per `speech_key = group_id.unwrap_or(maneuver.id)` on the current route.
@@ -218,8 +221,12 @@ pub struct VoiceScheduler {
     spoken_now: BTreeSet<(u32, u32)>,
     /// Active (not yet `tts_done` / `tts_stopped` / stopped) P1 utterances.
     active_p1: Vec<ActiveUtterance>,
-    /// Active P2 utterances (preempted with `Stop` when P1 arrives).
+    /// Active P2 utterances (preempted with `Stop` when P1, call, or audio focus loss arrives).
     active_p2: Vec<ActiveUtterance>,
+    /// Phone call active (`EventBody::CallState { active }`; 05 §5: suppresses/stops P2).
+    call_active: bool,
+    /// Audio focus lost (`EventBody::AudioFocusLost`..`AudioFocusGained`; 05 §5: suppresses/stops P2).
+    audio_focus_lost: bool,
     /// Earliest future (`> now`) P1 maneuver speech time for `next_wake_mono_ms`.
     next_p1_wake_ms: Option<u64>,
 }
@@ -234,7 +241,24 @@ impl VoiceScheduler {
             spoken_now: BTreeSet::new(),
             active_p1: Vec::new(),
             active_p2: Vec::new(),
+            call_active: false,
+            audio_focus_lost: false,
             next_p1_wake_ms: None,
+        }
+    }
+
+    /// True while phone call is active or audio focus is lost (05 §5: P2 suppressed).
+    pub fn is_p2_suppressed(&self) -> bool {
+        self.call_active || self.audio_focus_lost
+    }
+
+    /// Current suppression reason for logging (`None` when P2 may speak).
+    pub fn p2_suppression_reason(&self) -> Option<&'static str> {
+        match (self.call_active, self.audio_focus_lost) {
+            (true, true) => Some("call_active+audio_focus_lost"),
+            (true, false) => Some("call_active"),
+            (false, true) => Some("audio_focus_lost"),
+            (false, false) => None,
         }
     }
 
@@ -310,14 +334,25 @@ impl VoiceScheduler {
         }
     }
 
-    /// Queue a P2 fixed-template utterance (tracked so P1 can preempt it with `Stop`).
+    /// Queue a P2 fixed-template utterance unless suppressed by an active phone call or lost
+    /// audio focus (05 §5). Returns `Some(token)` when queued, or `None` when suppressed.
     pub fn emit_p2(
         &mut self,
+        at: u64,
         route_key: Option<&RouteKey>,
         template_id: &str,
         params: BTreeMap<String, VoiceParamValue>,
         pending_voice: &mut Vec<VoiceCmd>,
-    ) -> String {
+        log: &mut Vec<LogEvent>,
+    ) -> Option<String> {
+        if let Some(reason) = self.p2_suppression_reason() {
+            log.push(log_at(
+                at,
+                "p2_suppressed",
+                Some(format!("template={template_id} reason={reason}")),
+            ));
+            return None;
+        }
         let token = self.next_p2_token(route_key, template_id);
         pending_voice.push(VoiceCmd::Speak {
             token: token.clone(),
@@ -330,7 +365,7 @@ impl VoiceScheduler {
             is_maneuver: false,
             dispatched: false,
         });
-        token
+        Some(token)
     }
 
     /// Stop a specific active P2 utterance (e.g. when its confirmation or avoid chip is
@@ -350,6 +385,41 @@ impl VoiceScheduler {
         true
     }
 
+    /// `EventBody::CallState { active }` (05 §5): while active, stop any dispatched P2
+    /// utterances and suppress any unsent P2 utterances queued in `pending_voice`.
+    pub fn on_call_state(
+        &mut self,
+        at: u64,
+        active: bool,
+        pending_voice: &mut Vec<VoiceCmd>,
+        stops: &mut Vec<VoiceCmd>,
+        log: &mut Vec<LogEvent>,
+    ) {
+        self.call_active = active;
+        if active {
+            self.stop_or_suppress_all_p2(at, "call_active", pending_voice, stops, log);
+        }
+    }
+
+    /// `EventBody::AudioFocusLost {}` (05 §5): stop any dispatched P2 utterances and suppress
+    /// any unsent P2 utterances queued in `pending_voice`.
+    pub fn on_audio_focus_lost(
+        &mut self,
+        at: u64,
+        pending_voice: &mut Vec<VoiceCmd>,
+        stops: &mut Vec<VoiceCmd>,
+        log: &mut Vec<LogEvent>,
+    ) {
+        self.audio_focus_lost = true;
+        self.stop_or_suppress_all_p2(at, "audio_focus_lost", pending_voice, stops, log);
+    }
+
+    /// `EventBody::AudioFocusGained {}` (05 §5): restores P2 eligibility (never resumes a
+    /// previously stopped utterance).
+    pub fn on_audio_focus_gained(&mut self) {
+        self.audio_focus_lost = false;
+    }
+
     /// Preempt active P2 utterances when P1 is speaking on this tick (05 §5: P1 > P2 > P3).
     /// Dispatched P2 utterances receive `Stop`; un-dispatched P2 utterances queued on the same
     /// tick are dropped so P2 never plays over or right before P1.
@@ -360,19 +430,30 @@ impl VoiceScheduler {
         stops: &mut Vec<VoiceCmd>,
         log: &mut Vec<LogEvent>,
     ) {
+        self.stop_or_suppress_all_p2(now, "p1", pending_voice, stops, log);
+    }
+
+    fn stop_or_suppress_all_p2(
+        &mut self,
+        at: u64,
+        reason: &str,
+        pending_voice: &mut Vec<VoiceCmd>,
+        stops: &mut Vec<VoiceCmd>,
+        log: &mut Vec<LogEvent>,
+    ) {
         for u in self.active_p2.drain(..) {
             if u.dispatched {
                 log.push(log_at(
-                    now,
-                    "p2_stopped_by_p1",
+                    at,
+                    &format!("p2_stopped_by_{reason}"),
                     Some(format!("token={}", u.token)),
                 ));
                 stops.push(VoiceCmd::Stop { token: u.token });
             } else {
                 remove_unsent_speak(pending_voice, &u.token);
                 log.push(log_at(
-                    now,
-                    "p2_suppressed_by_p1",
+                    at,
+                    &format!("p2_suppressed_by_{reason}"),
                     Some(format!("token={}", u.token)),
                 ));
             }
