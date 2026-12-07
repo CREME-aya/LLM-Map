@@ -46,6 +46,9 @@ typedef struct dc_session dc_session;
           *       baseline_facts?: CandidateFacts[], user_requested_comparison?: bool,
           *       detour_policy?: DetourPolicyConfig, max_detour_ratio_permille?: 1000..=1350|null}
           *      eta_estimate_s = pre-search ETA estimate (< 1800 -> short; >= 1800 or absent -> long)
+          *      budget.deadline_ms (optional relative ms, null rejected) may only shorten the
+          *      distance-class comparison budget (3 s / 8 s -> comparison_budget_shortened log;
+          *      0 expires immediately with rank{[], budget_expired} and no start).
           *      Stage 1 (baseline_facts absent): queues baseline c1 (explicit_plan, up to 2 engine_alternates
           *      when vias is empty). Stage 2 (baseline_facts present for the active plan_request_id):
           *      evaluates 03 §3.1 additional-search triggers (baseline avoid targets -> through_anchor

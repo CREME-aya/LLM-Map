@@ -159,10 +159,16 @@ fn rust_mirror_agrees_on_trip_plan_snapshot() {
             seen += 1;
             let v = load(&path);
             let by_schema = compile(&schema).is_valid(&v);
-            let by_serde =
-                serde_json::from_value::<contracts::plan::TripPlanSnapshot>(v.clone()).is_ok();
-            assert_eq!(by_schema, by_serde, "{}", path.display());
-            if kind == "valid" {
+            let by_serde = serde_json::from_value::<contracts::plan::TripPlanSnapshot>(v.clone());
+            assert_eq!(by_schema, by_serde.is_ok(), "{}", path.display());
+            if let Ok(typed) = by_serde {
+                let back = serde_json::to_value(&typed).unwrap();
+                assert!(
+                    compile(&schema).is_valid(&back),
+                    "round trip {}",
+                    path.display()
+                );
+                assert_eq!(back, v, "exact round trip {}", path.display());
                 let mut extra = v.clone();
                 extra["budget"]["extra"] = serde_json::json!(1);
                 assert!(!compile(&schema).is_valid(&extra));
@@ -172,7 +178,7 @@ fn rust_mirror_agrees_on_trip_plan_snapshot() {
             }
         }
     }
-    assert!(seen >= 2);
+    assert!(seen >= 4, "trip-plan-snapshot fixtures found: {seen}");
 }
 
 /// contracts::facts::CandidateFacts (the `alt_facts` of dc_avoid_offer_eval) agrees with

@@ -44,10 +44,14 @@
     },
     "depart_at_unix_s": { "$ref": "common.schema.json#/$defs/UnixS" },
     "budget": {
-      "type": "object", "additionalProperties": false, "required": ["max_requests", "deadline_ms"],
+      "type": "object", "additionalProperties": false, "required": ["max_requests"],
       "properties": {
         "max_requests": { "type": "integer", "minimum": 1 },
-        "deadline_ms": { "type": "integer", "minimum": 0 }
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional relative comparison budget cap in ms from plan start (03 §3.1): effective budget = min(distance_class budget 3 s / 8 s, deadline_ms). May only shorten; omit to use the distance_class budget unchanged (null is not allowed)."
+        }
       }
     }
   },

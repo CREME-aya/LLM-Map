@@ -1185,3 +1185,130 @@ fn intent_contract_fixtures_agree_with_dc_validate_override() {
         dc_session_free(s);
     }
 }
+
+/// 03 §3.1 `TripPlanSnapshot.budget.deadline_ms` through C ABI:
+/// - shortened (`long` 8000 ms -> 1500 ms) logs `comparison_budget_shortened` and wakes at now + 1500
+/// - exact class budget (`short` 3000 ms == 3000 ms) does not shorten or log
+/// - `deadline_ms: 0` immediately emits `rank{[], budget_expired}` with no `start`
+/// - omitted `deadline_ms` keeps the full distance-class budget
+/// - `deadline_ms: null` is rejected with `E_SCHEMA`
+#[test]
+fn plan_candidates_budget_deadline_ms_through_c_abi() {
+    unsafe {
+        let base_snap: Value = serde_json::from_slice(
+            &std::fs::read(schema_fixture_dir("valid").join("trip-plan-snapshot.no-deadline.json"))
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Shortened (long 8000 -> 1500)
+        {
+            let mut s = ptr::null_mut();
+            take(dc_session_new(din(b"{}"), &mut s));
+            let mut snap = base_snap.clone();
+            snap["budget"]["deadline_ms"] = serde_json::json!(1_500);
+            let req = serde_json::json!({"now_mono_ms": 100, "snapshot": snap});
+            let v = take(dc_plan_candidates(
+                s,
+                din(&serde_json::to_vec(&req).unwrap()),
+            ));
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["data"]["distance_class"], "long");
+            assert_eq!(v["data"]["next_wake_mono_ms"], 1_600);
+            assert!(v["data"]["log"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["what"] == "comparison_budget_shortened"));
+            dc_session_free(s);
+        }
+
+        // 2. Exact class budget (short 3000 == 3000) -> no shortening log
+        {
+            let mut s = ptr::null_mut();
+            take(dc_session_new(din(b"{}"), &mut s));
+            let mut snap = base_snap.clone();
+            snap["budget"]["deadline_ms"] = serde_json::json!(3_000);
+            let req = serde_json::json!({
+                "now_mono_ms": 100,
+                "eta_estimate_s": 1_799,
+                "snapshot": snap
+            });
+            let v = take(dc_plan_candidates(
+                s,
+                din(&serde_json::to_vec(&req).unwrap()),
+            ));
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["data"]["next_wake_mono_ms"], 3_100);
+            assert!(!v["data"]["log"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["what"] == "comparison_budget_shortened"));
+            dc_session_free(s);
+        }
+
+        // 3. Expired at start (deadline_ms == 0) -> rank{[], budget_expired}, no start
+        {
+            let mut s = ptr::null_mut();
+            take(dc_session_new(din(b"{}"), &mut s));
+            let mut snap = base_snap.clone();
+            snap["budget"]["deadline_ms"] = serde_json::json!(0);
+            let req = serde_json::json!({"now_mono_ms": 100, "snapshot": snap});
+            let v = take(dc_plan_candidates(
+                s,
+                din(&serde_json::to_vec(&req).unwrap()),
+            ));
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["data"]["candidates"].as_array().unwrap().len(), 0);
+            let cmds = v["data"]["planner_cmds"].as_array().unwrap();
+            assert_eq!(cmds.len(), 1, "{v}");
+            assert_eq!(cmds[0]["cmd"], "rank");
+            assert_eq!(cmds[0]["reason"], "budget_expired");
+            assert_eq!(cmds[0]["facts_refs"].as_array().unwrap().len(), 0);
+            assert!(v["data"]["next_wake_mono_ms"].is_null());
+            dc_session_free(s);
+        }
+
+        // 4. Omitted deadline_ms -> full long 8000 ms budget, no shortening log
+        {
+            let mut s = ptr::null_mut();
+            take(dc_session_new(din(b"{}"), &mut s));
+            let req = serde_json::json!({"now_mono_ms": 100, "snapshot": base_snap});
+            let v = take(dc_plan_candidates(
+                s,
+                din(&serde_json::to_vec(&req).unwrap()),
+            ));
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["data"]["distance_class"], "long");
+            assert_eq!(v["data"]["next_wake_mono_ms"], 8_100);
+            assert!(!v["data"]["log"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["what"] == "comparison_budget_shortened"));
+            dc_session_free(s);
+        }
+
+        // 5. null deadline_ms -> E_SCHEMA
+        {
+            let mut s = ptr::null_mut();
+            take(dc_session_new(din(b"{}"), &mut s));
+            let null_snap: Value = serde_json::from_slice(
+                &std::fs::read(
+                    schema_fixture_dir("invalid").join("trip-plan-snapshot.null-deadline.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let req = serde_json::json!({"now_mono_ms": 100, "snapshot": null_snap});
+            let v = take(dc_plan_candidates(
+                s,
+                din(&serde_json::to_vec(&req).unwrap()),
+            ));
+            assert_eq!(v["ok"], false, "{v}");
+            assert_eq!(v["error"]["code"], "E_SCHEMA", "{v}");
+            dc_session_free(s);
+        }
+    }
+}

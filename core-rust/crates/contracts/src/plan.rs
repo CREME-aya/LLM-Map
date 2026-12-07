@@ -70,12 +70,28 @@ pub struct Avoid {
     pub ferry: bool,
 }
 
+fn deserialize_non_null_u64<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanBudget {
     /// `minimum: 1` in the schema; the planner also caps it at 5 requests (03 §3.1 item 3).
     pub max_requests: u32,
-    pub deadline_ms: u64,
+    /// Optional relative comparison budget cap in ms from plan start (03 §3.1):
+    /// `effective_budget_ms = min(class_budget_ms, deadline_ms)`. May only shorten; omit to use
+    /// the distance-class budget unchanged. `null` is rejected to match
+    /// `schema/trip-plan-snapshot.schema.json`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_u64"
+    )]
+    pub deadline_ms: Option<u64>,
 }
 
 /// Directed edge transition to avoid in a `through_anchor` search (03 §3.1).

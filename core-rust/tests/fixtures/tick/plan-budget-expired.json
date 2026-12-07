@@ -1,10 +1,10 @@
 {
-  "description": "Plan comparison budget (03 §3.1). Stage 1 plan_candidates p1 at 0 without an ETA estimate -> long, comparison budget 0 + 8000; queues c1 baseline (explicit_plan). r1 (c1) returns ok at 2000; Stage 2 plan_candidates with only baseline facts (1 < 2 within detour cap, 0 avoid targets) queues c2/c3 costing_variant (comparison) and starts r2 (c2). At 8000 the budget passes: rank{p1, [facts-r1], budget_expired}, cancel r2, c3 dropped (never started). r2 keeps the slot: a reroute requested at 8500 starts nothing until r2's search_finished (ok -> discarded_late), then r3 (reroute) starts. 'expect_cmds' lists every planner_cmd of the step.",
+  "description": "Plan comparison budget (03 §3.1). Stage 1 plan_candidates p1 at 0 without an ETA estimate and without budget.deadline_ms -> long, comparison budget 0 + 8000; queues c1 baseline (explicit_plan). r1 (c1) returns ok at 2000; Stage 2 plan_candidates with only baseline facts (1 < 2 within detour cap, 0 avoid targets) queues c2/c3 costing_variant (comparison) and starts r2 (c2). At 8000 the budget passes: rank{p1, [facts-r1], budget_expired}, cancel r2, c3 dropped (never started). r2 keeps the slot: a reroute requested at 8500 starts nothing until r2's search_finished (ok -> discarded_late), then r3 (reroute) starts. 'expect_cmds' lists every planner_cmd of the step.",
   "route_key": {"trip_id":"t1","trip_revision":"3","route_revision":"7","graph_version":"jp-2026.11.0"},
   "snapshot": {"schema_version":1,"trip_id":"t1","trip_revision":"3","plan_request_id":"p1","graph_version":"jp-2026.11.0","policy_version":"pol-1",
     "origin":{"lat":35.681,"lon":139.767},"destination":{"display_point":{"lat":35.69,"lon":139.70}},
     "vias":[],"vehicle":{"profile":"standard_car","width_mm":1695,"height_mm":1550},"avoid":{"toll":false,"ferry":true},
-    "depart_at_unix_s":1795000000,"budget":{"max_requests":7,"deadline_ms":3000}},
+    "depart_at_unix_s":1795000000,"budget":{"max_requests":7}},
   "steps": [
     { "step": "plan_candidates", "now_mono_ms": 0,
       "expect_cmds": [{"cmd":"start","req_id":"r1","priority":"explicit_plan","distance_class":"long","candidate_id":"c1",

@@ -1382,17 +1382,18 @@ impl Session {
     }
 
     /// `dc_plan_candidates` body (02 §2.1 #5, 03 §3.1):
-    /// - Stage 1 (`req.baseline_facts` is `None`): fixes `distance_class`, queues `baseline`
-    ///   (`c1`, `explicit_plan`) with `route_key {trip_id, trip_revision, route_revision: "0",
-    ///   graph_version}` (03 §3.1), and returns the first `start`. Same `plan_request_id` as
-    ///   the current plan is idempotent (keeps `distance_class`, does not re-queue).
+    /// - Stage 1 (`req.baseline_facts` is `None`): fixes `distance_class`, applies optional
+    ///   `snapshot.budget.deadline_ms` (`min(class_budget_ms, deadline_ms)`, shortening only),
+    ///   queues `baseline` (`c1`, `explicit_plan`) with `route_key {trip_id, trip_revision,
+    ///   route_revision: "0", graph_version}` (03 §3.1), and returns the first `start` (or
+    ///   immediate `rank{budget_expired}` without `start` when `deadline_ms == Some(0)`). Same
+    ///   `plan_request_id` as the current plan is idempotent (keeps `distance_class`, does not
+    ///   re-queue).
     /// - Stage 2 (`req.baseline_facts` is `Some(facts)`): evaluates the 3 additional-search
     ///   conditions of 03 §3.1 (`through_anchor` → `costing_variant`, capped at 5 requests /
     ///   7 accepted candidates and comparison budget). If none apply and baseline finished,
     ///   emits `rank{all_done}`. Also reopens a closed plan (`commit_state == Open`) when
     ///   `user_requested_comparison == true` to issue any unissued candidate kinds.
-    ///
-    /// TODO(abi-v1): `budget.deadline_ms` is not yet applied to the comparison budget.
     pub fn plan_candidates_req(&mut self, req: &PlanCandidatesRequest) -> PlanCandidates {
         let mut fx = Effects::default();
         let mut extra_log = Vec::new();
@@ -1427,10 +1428,12 @@ impl Session {
                         priority: baseline.priority,
                     },
                     max_requests,
+                    snapshot.budget.deadline_ms,
                     req.user_requested_comparison,
                     &mut fx,
                 );
-                let out_candidates = if same_plan {
+                let closed = self.planner.plan().is_none_or(|p| p.searches_closed);
+                let out_candidates = if same_plan || closed {
                     Vec::new()
                 } else {
                     vec![baseline]
@@ -1446,39 +1449,45 @@ impl Session {
                         &snapshot.plan_request_id,
                         req.eta_estimate_s,
                         route_key,
+                        snapshot.budget.deadline_ms,
                         req.user_requested_comparison,
                         &mut fx,
                     )
                 };
-                let detour_cfg = req.detour_policy.unwrap_or_default();
-                let detour_policy =
-                    rank::effective_detour_policy(&detour_cfg, req.max_detour_ratio_permille);
-                let plan = self.planner.plan().expect("plan initialized");
-                let user_req = plan.user_requested_comparison || req.user_requested_comparison;
-                let decision = crate::candidates::plan_additional_candidates(
-                    &crate::candidates::AdditionalSearchContext {
-                        snapshot,
-                        initial_facts,
-                        detour_policy,
-                        tight: false,
-                        user_requested_comparison: user_req,
-                        requests_issued: plan.requests_issued,
-                        accepted_candidates: plan.total_accepted_candidates(),
-                        next_candidate_seq: plan.next_candidate_seq,
-                        issued_avoids: &plan.issued_avoids,
-                        issued_variants: &plan.issued_variants,
-                        candidate_avoids: &plan.candidate_avoids,
-                    },
-                );
-                let emitted = self.planner.apply_additional_plan_searches(
-                    now,
-                    &snapshot.plan_request_id,
-                    decision.requests,
-                    decision.accepted_initial_count,
-                    user_req,
-                    &mut fx,
-                );
-                (dc, emitted)
+                if !same_plan && self.planner.plan().is_some_and(|p| p.searches_closed) {
+                    (dc, Vec::new())
+                } else {
+                    let detour_cfg = req.detour_policy.unwrap_or_default();
+                    let detour_policy =
+                        rank::effective_detour_policy(&detour_cfg, req.max_detour_ratio_permille);
+                    let plan = self.planner.plan().expect("plan initialized");
+                    let user_req = plan.user_requested_comparison || req.user_requested_comparison;
+                    let decision = crate::candidates::plan_additional_candidates(
+                        &crate::candidates::AdditionalSearchContext {
+                            snapshot,
+                            initial_facts,
+                            detour_policy,
+                            tight: false,
+                            user_requested_comparison: user_req,
+                            requests_issued: plan.requests_issued,
+                            accepted_candidates: plan.total_accepted_candidates(),
+                            next_candidate_seq: plan.next_candidate_seq,
+                            issued_avoids: &plan.issued_avoids,
+                            issued_variants: &plan.issued_variants,
+                            candidate_avoids: &plan.candidate_avoids,
+                        },
+                    );
+                    let emitted = self.planner.apply_additional_plan_searches(
+                        now,
+                        &snapshot.plan_request_id,
+                        decision.requests,
+                        decision.accepted_initial_count,
+                        snapshot.budget.deadline_ms,
+                        user_req,
+                        &mut fx,
+                    );
+                    (dc, emitted)
+                }
             }
         };
 
