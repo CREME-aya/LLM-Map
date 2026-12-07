@@ -1119,6 +1119,123 @@ class NavigationSessionJniIntegrationTest {
         }
     }
 
+    @Test
+    fun planCandidatesBudgetDeadlineMsThroughRealJni() {
+        ensureNativeLibraryPresent()
+
+        val noDeadlineSnap = Json.parseToJsonElement(
+            File(repoRoot(), "schema/fixtures/valid/trip-plan-snapshot.no-deadline.json").readText(Charsets.UTF_8),
+        ).jsonObject
+        val nullDeadlineSnap = Json.parseToJsonElement(
+            File(repoRoot(), "schema/fixtures/invalid/trip-plan-snapshot.null-deadline.json").readText(Charsets.UTF_8),
+        ).jsonObject
+
+        fun snapshotWithDeadline(deadlineMs: Long?): JsonObject = buildJsonObject {
+            for ((k, v) in noDeadlineSnap) {
+                if (k == "budget") {
+                    put(
+                        k,
+                        buildJsonObject {
+                            put("max_requests", 5)
+                            if (deadlineMs != null) {
+                                put("deadline_ms", deadlineMs)
+                            }
+                        },
+                    )
+                } else {
+                    put(k, v)
+                }
+            }
+        }
+
+        // 1. Shortened (long 8000 -> 1500): next_wake = now + 1500, comparison_budget_shortened logged, expires at now + 1500
+        DcSession.open("{}".toByteArray(Charsets.UTF_8), JniCoreApi).getOrThrow().use { s ->
+            val req = buildJsonObject {
+                put("now_mono_ms", 100L)
+                put("snapshot", snapshotWithDeadline(1_500L))
+            }.toString().toByteArray(Charsets.UTF_8)
+            val env = WireCodec.decodeEnvelope(s.planCandidates(req))
+            assertTrue(env is DcEnvelope.Ok, "shortened plan_candidates failed: $env")
+            val data = (env as DcEnvelope.Ok).data.jsonObject
+            assertEquals(1_600L, data["next_wake_mono_ms"]!!.jsonPrimitive.long)
+            val logWhats = data["log"]!!.jsonArray.map { it.jsonObject["what"]!!.jsonPrimitive.content }
+            assertTrue("comparison_budget_shortened" in logWhats, "expected shortening log: $logWhats")
+
+            val tickBefore = WireCodec.decodeEnvelope(
+                s.tick(WireCodec.encodeTickInput(nowMonoMs = 1_599L, fix = null, events = emptyList())),
+            ) as DcEnvelope.Ok
+            assertTrue(tickBefore.data.jsonObject["planner_cmds"]!!.jsonArray.isEmpty())
+
+            val tickAt = WireCodec.decodeEnvelope(
+                s.tick(WireCodec.encodeTickInput(nowMonoMs = 1_600L, fix = null, events = emptyList())),
+            ) as DcEnvelope.Ok
+            val cmds = tickAt.data.jsonObject["planner_cmds"]!!.jsonArray
+            assertTrue(
+                cmds.any {
+                    it.jsonObject["cmd"]?.jsonPrimitive?.content == "rank" &&
+                        it.jsonObject["reason"]?.jsonPrimitive?.content == "budget_expired"
+                },
+                "expected rank budget_expired at 1600: $cmds",
+            )
+        }
+
+        // 2. Exact class budget (short 3000 == 3000): no shortening log
+        DcSession.open("{}".toByteArray(Charsets.UTF_8), JniCoreApi).getOrThrow().use { s ->
+            val req = buildJsonObject {
+                put("now_mono_ms", 100L)
+                put("eta_estimate_s", 1_799L)
+                put("snapshot", snapshotWithDeadline(3_000L))
+            }.toString().toByteArray(Charsets.UTF_8)
+            val env = WireCodec.decodeEnvelope(s.planCandidates(req)) as DcEnvelope.Ok
+            val data = env.data.jsonObject
+            assertEquals(3_100L, data["next_wake_mono_ms"]!!.jsonPrimitive.long)
+            val logWhats = data["log"]!!.jsonArray.map { it.jsonObject["what"]!!.jsonPrimitive.content }
+            assertFalse("comparison_budget_shortened" in logWhats, "unexpected shortening log: $logWhats")
+        }
+
+        // 3. Expired at start (deadline_ms == 0): immediate rank{[], budget_expired} with no start
+        DcSession.open("{}".toByteArray(Charsets.UTF_8), JniCoreApi).getOrThrow().use { s ->
+            val req = buildJsonObject {
+                put("now_mono_ms", 100L)
+                put("snapshot", snapshotWithDeadline(0L))
+            }.toString().toByteArray(Charsets.UTF_8)
+            val env = WireCodec.decodeEnvelope(s.planCandidates(req)) as DcEnvelope.Ok
+            val data = env.data.jsonObject
+            assertTrue(data["candidates"]!!.jsonArray.isEmpty())
+            val cmds = data["planner_cmds"]!!.jsonArray
+            assertEquals(1, cmds.size, "expected only rank command: $cmds")
+            assertEquals("rank", cmds[0].jsonObject["cmd"]!!.jsonPrimitive.content)
+            assertEquals("budget_expired", cmds[0].jsonObject["reason"]!!.jsonPrimitive.content)
+            assertTrue(cmds[0].jsonObject["facts_refs"]!!.jsonArray.isEmpty())
+            val logWhats = data["log"]!!.jsonArray.map { it.jsonObject["what"]!!.jsonPrimitive.content }
+            assertTrue("comparison_budget_shortened" in logWhats)
+            assertTrue("comparison_budget_expired" in logWhats)
+        }
+
+        // 4. Omitted deadline_ms: full long 8000 ms budget, no shortening log
+        DcSession.open("{}".toByteArray(Charsets.UTF_8), JniCoreApi).getOrThrow().use { s ->
+            val req = buildJsonObject {
+                put("now_mono_ms", 100L)
+                put("snapshot", noDeadlineSnap)
+            }.toString().toByteArray(Charsets.UTF_8)
+            val env = WireCodec.decodeEnvelope(s.planCandidates(req)) as DcEnvelope.Ok
+            val data = env.data.jsonObject
+            assertEquals(8_100L, data["next_wake_mono_ms"]!!.jsonPrimitive.long)
+            val logWhats = data["log"]!!.jsonArray.map { it.jsonObject["what"]!!.jsonPrimitive.content }
+            assertFalse("comparison_budget_shortened" in logWhats)
+        }
+
+        // 5. null deadline_ms: rejected with E_SCHEMA
+        DcSession.open("{}".toByteArray(Charsets.UTF_8), JniCoreApi).getOrThrow().use { s ->
+            val req = buildJsonObject {
+                put("now_mono_ms", 100L)
+                put("snapshot", nullDeadlineSnap)
+            }.toString().toByteArray(Charsets.UTF_8)
+            val env = WireCodec.decodeEnvelope(s.planCandidates(req))
+            assertTrue(env is DcEnvelope.Err && env.code == "E_SCHEMA", "expected E_SCHEMA for null deadline_ms: $env")
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------

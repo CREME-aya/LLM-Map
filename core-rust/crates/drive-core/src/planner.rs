@@ -146,6 +146,10 @@ pub struct Plan {
     pub plan_request_id: String,
     pub distance_class: DistanceClass,
     pub started_at_mono_ms: u64,
+    /// Effective comparison budget duration in ms for this plan (03 §3.1):
+    /// `min(limits.comparison_budget_ms(distance_class), snapshot.budget.deadline_ms)` when
+    /// `deadline_ms` is present, otherwise `limits.comparison_budget_ms(distance_class)`.
+    pub comparison_budget_ms: u64,
     /// Key every candidate search of the plan is started with.
     pub route_key: Option<RouteKey>,
     /// `TripPlanSnapshot.trip_revision` of this plan (present when started with a route_key).
@@ -441,15 +445,17 @@ impl SearchPlanner {
             eta_estimate_s,
             route_key,
             searches,
+            None,
             false,
             false,
             fx,
         )
     }
 
-    /// Stage-1 plan start (03 §3.1): fixes `distance_class`, queues `baseline` (`c1`), and
-    /// marks `awaiting_additional_decision` when `max_requests > 1` so baseline completion
-    /// waits for Stage-2 `dc_plan_candidates(baseline_facts: Some(...))`.
+    /// Stage-1 plan start (03 §3.1): fixes `distance_class`, applies optional
+    /// `budget.deadline_ms` (shortening only), queues `baseline` (`c1`), and marks
+    /// `awaiting_additional_decision` when `max_requests > 1` so baseline completion waits
+    /// for Stage-2 `dc_plan_candidates(baseline_facts: Some(...))`.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_plan_stage1(
         &mut self,
@@ -459,6 +465,7 @@ impl SearchPlanner {
         route_key: RouteKey,
         baseline: PlanSearch,
         max_requests: u32,
+        deadline_ms: Option<u64>,
         user_requested_comparison: bool,
         fx: &mut Effects,
     ) -> DistanceClass {
@@ -468,6 +475,7 @@ impl SearchPlanner {
             eta_estimate_s,
             Some(route_key),
             vec![baseline],
+            deadline_ms,
             max_requests > 1,
             user_requested_comparison,
             fx,
@@ -476,12 +484,14 @@ impl SearchPlanner {
 
     /// Starts a fresh plan without queuing baseline (used when Stage-2 `baseline_facts` arrive
     /// for a new `plan_request_id` directly), marking baseline (`c1`) as already issued.
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_plan_for_additional(
         &mut self,
         now: u64,
         plan_request_id: &str,
         eta_estimate_s: Option<u64>,
         route_key: RouteKey,
+        deadline_ms: Option<u64>,
         user_requested_comparison: bool,
         fx: &mut Effects,
     ) -> DistanceClass {
@@ -491,17 +501,43 @@ impl SearchPlanner {
             eta_estimate_s,
             Some(route_key),
             Vec::new(),
+            deadline_ms,
             false,
             user_requested_comparison,
             fx,
         );
         if let Some(p) = self.plan.as_mut() {
-            if p.plan_request_id == plan_request_id && p.requests_issued == 0 {
+            if p.plan_request_id == plan_request_id && !p.searches_closed && p.requests_issued == 0
+            {
                 p.requests_issued = 1;
                 p.next_candidate_seq = 2;
             }
         }
         dc
+    }
+
+    /// Resolves effective comparison budget = `min(class_budget_ms, deadline_ms)` (03 §3.1).
+    /// Logs `comparison_budget_shortened` only when `deadline_ms` strictly shortens the
+    /// distance-class budget.
+    fn resolve_comparison_budget(
+        &self,
+        now: u64,
+        plan_request_id: &str,
+        distance_class: DistanceClass,
+        deadline_ms: Option<u64>,
+        fx: &mut Effects,
+    ) -> u64 {
+        let class_budget_ms = self.limits.comparison_budget_ms(distance_class);
+        match deadline_ms {
+            Some(dl) if dl < class_budget_ms => {
+                let detail = format!(
+                    "plan_request_id={plan_request_id} class_budget_ms={class_budget_ms} deadline_ms={dl} effective_budget_ms={dl}"
+                );
+                log(fx, now, "comparison_budget_shortened", None, Some(detail));
+                dl
+            }
+            _ => class_budget_ms,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -512,6 +548,7 @@ impl SearchPlanner {
         eta_estimate_s: Option<u64>,
         route_key: Option<RouteKey>,
         searches: Vec<PlanSearch>,
+        deadline_ms: Option<u64>,
         awaiting_additional_decision: bool,
         user_requested_comparison: bool,
         fx: &mut Effects,
@@ -540,16 +577,47 @@ impl SearchPlanner {
                 class_name(distance_class)
             )),
         );
+        let comparison_budget_ms =
+            self.resolve_comparison_budget(now, plan_request_id, distance_class, deadline_ms, fx);
+        let trip_revision = route_key.as_ref().map(|k| k.trip_revision);
+        if comparison_budget_ms == 0 {
+            self.plan = Some(Plan {
+                plan_request_id: plan_request_id.to_owned(),
+                distance_class,
+                started_at_mono_ms: now,
+                comparison_budget_ms: 0,
+                route_key,
+                trip_revision,
+                queue: VecDeque::new(),
+                facts_refs: Vec::new(),
+                ok_searches: Vec::new(),
+                awaiting_additional_decision: false,
+                requests_issued: 0,
+                next_candidate_seq: 1,
+                baseline_accepted_count: 0,
+                additional_ok_count: 0,
+                issued_avoids: Vec::new(),
+                issued_variants: Vec::new(),
+                candidate_avoids: BTreeMap::new(),
+                user_requested_comparison,
+                searches_closed: false,
+                commit_state: PlanCommitState::Open,
+            });
+            let detail = format!("plan_request_id={plan_request_id}");
+            log(fx, now, "comparison_budget_expired", None, Some(detail));
+            self.rank(now, RankReason::BudgetExpired, fx);
+            return distance_class;
+        }
         let head = searches.first().map(|s| s.priority);
         let requests_issued = searches.len();
         let next_candidate_seq = u32::try_from(requests_issued)
             .unwrap_or(u32::MAX)
             .saturating_add(1);
-        let trip_revision = route_key.as_ref().map(|k| k.trip_revision);
         self.plan = Some(Plan {
             plan_request_id: plan_request_id.to_owned(),
             distance_class,
             started_at_mono_ms: now,
+            comparison_budget_ms,
             route_key,
             trip_revision,
             queue: searches.into(),
@@ -588,12 +656,14 @@ impl SearchPlanner {
     /// and/or `costing_variant` searches decided from baseline facts, or emits `rank{all_done}`
     /// if none are needed and baseline has already finished. Also supports reopening a closed
     /// plan (`commit_state == Open`) when the user explicitly requests comparison ("ほかの道も見る").
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_additional_plan_searches(
         &mut self,
         now: u64,
         plan_request_id: &str,
         candidates: Vec<CandidateRequest>,
         accepted_initial_count: usize,
+        deadline_ms: Option<u64>,
         user_requested_comparison: bool,
         fx: &mut Effects,
     ) -> Vec<CandidateRequest> {
@@ -619,13 +689,14 @@ impl SearchPlanner {
             }
         }
 
-        let (was_closed, can_reopen) = {
+        let (was_closed, can_reopen, dc) = {
             let p = self.plan.as_ref().expect("checked");
             (
                 p.searches_closed,
                 p.searches_closed
                     && p.commit_state == PlanCommitState::Open
                     && user_requested_comparison,
+                p.distance_class,
             )
         };
         if was_closed && !can_reopen {
@@ -635,13 +706,32 @@ impl SearchPlanner {
             return Vec::new();
         }
 
+        let reopened_budget_ms = if can_reopen {
+            let budget_ms =
+                self.resolve_comparison_budget(now, plan_request_id, dc, deadline_ms, fx);
+            if budget_ms == 0 {
+                let plan = self.plan.as_mut().expect("checked");
+                plan.searches_closed = false;
+                plan.started_at_mono_ms = now;
+                plan.comparison_budget_ms = 0;
+                let detail = format!("plan_request_id={plan_request_id}");
+                log(fx, now, "comparison_budget_expired", None, Some(detail));
+                self.rank(now, RankReason::BudgetExpired, fx);
+                return Vec::new();
+            }
+            Some(budget_ms)
+        } else {
+            None
+        };
+
         let mut ta_count = 0usize;
         let mut cv_count = 0usize;
         {
             let plan = self.plan.as_mut().expect("checked");
-            if can_reopen {
+            if let Some(budget_ms) = reopened_budget_ms {
                 plan.searches_closed = false;
                 plan.started_at_mono_ms = now;
+                plan.comparison_budget_ms = budget_ms;
             }
             plan.awaiting_additional_decision = false;
             plan.baseline_accepted_count = plan.baseline_accepted_count.max(accepted_initial_count);
@@ -783,6 +873,7 @@ impl SearchPlanner {
                 plan_request_id: format!("test-plan-{req_id}"),
                 distance_class: DistanceClass::Long,
                 started_at_mono_ms: 0,
+                comparison_budget_ms: self.limits.comparison_budget_ms(DistanceClass::Long),
                 trip_revision: Some(route_key.trip_revision),
                 route_key: Some(route_key),
                 queue: VecDeque::new(),
@@ -830,10 +921,10 @@ impl SearchPlanner {
 
     /// Comparison budget deadline of the current plan (None once searches closed / no plan).
     pub fn comparison_deadline(&self) -> Option<u64> {
-        self.plan.as_ref().filter(|p| !p.searches_closed).map(|p| {
-            p.started_at_mono_ms
-                .saturating_add(self.limits.comparison_budget_ms(p.distance_class))
-        })
+        self.plan
+            .as_ref()
+            .filter(|p| !p.searches_closed)
+            .map(|p| p.started_at_mono_ms.saturating_add(p.comparison_budget_ms))
     }
 
     /// Records the remaining ETA on `route_key` (the current route). Used for the distance

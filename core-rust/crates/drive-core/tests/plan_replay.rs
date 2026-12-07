@@ -1381,3 +1381,346 @@ fn through_anchor_discards_candidate_when_avoid_transition_remains() {
     assert_eq!(ranked.dropped[0].candidate_id, "c2");
     assert_eq!(ranked.dropped[0].reason, RankDropReason::TargetNotAvoided);
 }
+
+// ---- Comparison budget shortening via TripPlanSnapshot.budget.deadline_ms (03 §3.1) --------
+
+fn snapshot_with_deadline(max_requests: u32, deadline_ms: Option<u64>) -> TripPlanSnapshot {
+    let mut snap = snapshot(max_requests, 0);
+    snap.budget.deadline_ms = deadline_ms;
+    snap
+}
+
+/// 03 §3.1: `budget.deadline_ms` strictly smaller than the distance-class comparison budget
+/// (3 s / 8 s) shortens the comparison deadline, logs `comparison_budget_shortened` with
+/// original/deadline/effective values, and expires at `started_at + deadline_ms`.
+/// A `deadline_ms` larger than the distance-class budget never extends the budget and emits
+/// no shortening log.
+#[test]
+fn budget_deadline_ms_shortens_comparison_budget_and_logs() {
+    // (a) Long (8000 ms) shortened by deadline_ms = 2500 -> deadline = 100 + 2500 = 2600
+    {
+        let mut s = Session::new(SessionConfig::default());
+        let snap = snapshot_with_deadline(5, Some(2_500));
+        let o = s.plan_candidates(100, None, &snap);
+        assert_eq!(o.distance_class, contracts::tick::DistanceClass::Long);
+        assert_eq!(s.planner().comparison_deadline(), Some(2_600));
+        assert_eq!(o.next_wake_mono_ms, Some(2_600));
+        let shortened = o
+            .log
+            .iter()
+            .find(|l| l.what == "comparison_budget_shortened")
+            .expect("comparison_budget_shortened log expected");
+        assert_eq!(shortened.at_mono_ms, 100);
+        let detail = shortened.detail.as_deref().unwrap_or("");
+        assert!(detail.contains("plan_request_id=p1"), "{detail}");
+        assert!(detail.contains("class_budget_ms=8000"), "{detail}");
+        assert!(detail.contains("deadline_ms=2500"), "{detail}");
+        assert!(detail.contains("effective_budget_ms=2500"), "{detail}");
+
+        // 1 ms before shortened deadline: not expired yet
+        let o = s.tick(at(2_599));
+        assert!(o.planner_cmds.is_empty());
+        assert!(!whats(&o.log).contains(&"comparison_budget_expired"));
+
+        // Exact shortened deadline: expires and cancels running baseline
+        let o = s.tick(at(2_600));
+        assert!(whats(&o.log).contains(&"comparison_budget_expired"));
+        assert_eq!(
+            ranks(&o.planner_cmds),
+            vec![(vec![], RankReason::BudgetExpired)]
+        );
+        assert!(o.planner_cmds.contains(&PlannerCmd::Cancel {
+            req_id: "r1".into()
+        }));
+    }
+
+    // (b) Short (3000 ms) shortened by deadline_ms = 1200 across Stage 1 -> Stage 2
+    {
+        let mut s = Session::new(SessionConfig::default());
+        let snap = snapshot_with_deadline(5, Some(1_200));
+        let o = s.plan_candidates(500, Some(600), &snap);
+        assert_eq!(o.distance_class, contracts::tick::DistanceClass::Short);
+        assert_eq!(s.planner().comparison_deadline(), Some(1_700));
+        assert_eq!(o.next_wake_mono_ms, Some(1_700));
+        let shortened = o
+            .log
+            .iter()
+            .find(|l| l.what == "comparison_budget_shortened")
+            .expect("comparison_budget_shortened log expected");
+        let detail = shortened.detail.as_deref().unwrap_or("");
+        assert!(detail.contains("class_budget_ms=3000"), "{detail}");
+        assert!(detail.contains("deadline_ms=1200"), "{detail}");
+        assert!(detail.contains("effective_budget_ms=1200"), "{detail}");
+
+        // Baseline completes at 900; Stage 2 queues c2/c3 and starts r2
+        s.tick(finished(900, "r1", "ok", Some("f1")));
+        let o = s.plan_candidates_req(&stage2_req(
+            900,
+            &snap,
+            vec![make_fact("c1", FactLabel::Baseline, "fp-base", 600_000)],
+            false,
+        ));
+        assert_eq!(o.candidates.len(), 2);
+        assert_eq!(o.next_wake_mono_ms, Some(1_700));
+        assert!(!whats(&o.log).contains(&"comparison_budget_shortened"));
+
+        let o = s.tick(at(1_699));
+        assert!(o.planner_cmds.is_empty());
+
+        let o = s.tick(at(1_700));
+        assert!(whats(&o.log).contains(&"comparison_budget_expired"));
+        assert_eq!(
+            ranks(&o.planner_cmds),
+            vec![(vec!["f1".into()], RankReason::BudgetExpired)]
+        );
+        assert!(o.planner_cmds.contains(&PlannerCmd::Cancel {
+            req_id: "r2".into()
+        }));
+        assert_eq!(
+            whats(&o.log)
+                .iter()
+                .filter(|x| **x == "plan_search_dropped")
+                .count(),
+            1
+        );
+    }
+
+    // (c) deadline_ms larger than class budget NEVER extends and logs no shortening
+    for (eta, dl, expected_budget) in [
+        (Some(600), 10_000u64, 3_000u64),
+        (None, 15_000u64, 8_000u64),
+    ] {
+        let mut s = Session::new(SessionConfig::default());
+        let snap = snapshot_with_deadline(3, Some(dl));
+        let o = s.plan_candidates(50, eta, &snap);
+        assert_eq!(
+            s.planner().comparison_deadline(),
+            Some(50 + expected_budget)
+        );
+        assert_eq!(o.next_wake_mono_ms, Some(50 + expected_budget));
+        assert!(!whats(&o.log).contains(&"comparison_budget_shortened"));
+    }
+}
+
+/// 03 §3.1 boundary ("期限ちょうど"): `deadline_ms` equal to the distance-class comparison
+/// budget (short = 3000 ms, long = 8000 ms) does NOT shorten the budget, emits NO
+/// `comparison_budget_shortened` log, and expires cleanly at `started_at + class_budget_ms`.
+#[test]
+fn budget_deadline_ms_exact_class_budget_does_not_shorten() {
+    for (eta, class_budget, start_ms) in [(Some(1_799), 3_000u64, 100u64), (None, 8_000u64, 200u64)]
+    {
+        let mut s = Session::new(SessionConfig::default());
+        let snap = snapshot_with_deadline(3, Some(class_budget));
+        let o = s.plan_candidates(start_ms, eta, &snap);
+        assert_eq!(o.candidates.len(), 1);
+        assert_eq!(
+            starts(&o.planner_cmds),
+            vec![("r1".into(), SearchPriority::ExplicitPlan, Some("c1".into()))]
+        );
+        assert_eq!(
+            s.planner().comparison_deadline(),
+            Some(start_ms + class_budget)
+        );
+        assert_eq!(o.next_wake_mono_ms, Some(start_ms + class_budget));
+        assert!(
+            !whats(&o.log).contains(&"comparison_budget_shortened"),
+            "exact class budget must not log shortening"
+        );
+
+        let o = s.tick(at(start_ms + class_budget - 1));
+        assert!(o.planner_cmds.is_empty());
+
+        let o = s.tick(at(start_ms + class_budget));
+        assert!(whats(&o.log).contains(&"comparison_budget_expired"));
+        assert_eq!(
+            ranks(&o.planner_cmds),
+            vec![(vec![], RankReason::BudgetExpired)]
+        );
+        assert!(o.planner_cmds.contains(&PlannerCmd::Cancel {
+            req_id: "r1".into()
+        }));
+    }
+}
+
+/// 03 §3.1 boundary ("期限切れ"): `deadline_ms == 0` expires immediately at plan start without
+/// issuing any `start`, logging `comparison_budget_shortened` + `comparison_budget_expired` +
+/// `plan_ranked` and emitting `rank{facts_refs: [], reason: budget_expired}` at once.
+#[test]
+fn budget_deadline_ms_zero_expires_immediately_without_start() {
+    // (a) Stage 1 short and long with deadline_ms = 0
+    for (eta, class_budget) in [(Some(600), 3_000u64), (None, 8_000u64)] {
+        let mut s = Session::new(SessionConfig::default());
+        let snap = snapshot_with_deadline(5, Some(0));
+        let o = s.plan_candidates(250, eta, &snap);
+        assert!(o.candidates.is_empty(), "no candidates queued when expired");
+        assert!(starts(&o.planner_cmds).is_empty(), "no start emitted");
+        assert_eq!(
+            o.planner_cmds,
+            vec![PlannerCmd::Rank {
+                plan_request_id: "p1".into(),
+                facts_refs: vec![],
+                reason: RankReason::BudgetExpired,
+            }]
+        );
+        assert_eq!(o.next_wake_mono_ms, None);
+        assert_eq!(*s.planner().slot(), Slot::Idle);
+        assert_eq!(s.planner().comparison_deadline(), None);
+        let w = whats(&o.log);
+        assert!(w.contains(&"plan_started"));
+        assert!(w.contains(&"comparison_budget_shortened"));
+        assert!(w.contains(&"comparison_budget_expired"));
+        assert!(w.contains(&"plan_ranked"));
+        let shortened = o
+            .log
+            .iter()
+            .find(|l| l.what == "comparison_budget_shortened")
+            .unwrap();
+        let detail = shortened.detail.as_deref().unwrap_or("");
+        assert!(detail.contains(&format!("class_budget_ms={class_budget}")));
+        assert!(detail.contains("deadline_ms=0"));
+        assert!(detail.contains("effective_budget_ms=0"));
+
+        // Repeating Stage 1 for the same plan_request_id is idempotent
+        let o2 = s.plan_candidates(300, eta, &snap);
+        assert!(o2.candidates.is_empty());
+        assert!(o2.planner_cmds.is_empty());
+
+        // Subsequent tick emits nothing
+        let o3 = s.tick(at(1_000));
+        assert!(o3.planner_cmds.is_empty());
+    }
+
+    // (b) Superseding an active plan with a new plan that has deadline_ms = 0 cancels the old
+    // running search and immediately ranks the new plan empty without starting anything for it.
+    {
+        let mut s = Session::new(SessionConfig::default());
+        let p1 = snapshot_with_deadline(3, None);
+        s.plan_candidates(0, Some(600), &p1);
+        let mut p2 = snapshot_with_deadline(3, Some(0));
+        p2.plan_request_id = "p2".into();
+        let o = s.plan_candidates(100, Some(600), &p2);
+        assert!(o.candidates.is_empty());
+        assert!(starts(&o.planner_cmds).is_empty());
+        assert_eq!(
+            o.planner_cmds,
+            vec![
+                PlannerCmd::Cancel {
+                    req_id: "r1".into()
+                },
+                PlannerCmd::Rank {
+                    plan_request_id: "p2".into(),
+                    facts_refs: vec![],
+                    reason: RankReason::BudgetExpired,
+                },
+            ]
+        );
+        assert!(whats(&o.log).contains(&"plan_superseded"));
+        assert!(whats(&o.log).contains(&"comparison_budget_expired"));
+    }
+
+    // (c) Direct Stage-2 call for a brand-new plan_request_id with deadline_ms = 0 and
+    // user_requested_comparison = true must NOT reopen or start any search.
+    {
+        let mut s = Session::new(SessionConfig::default());
+        let snap = snapshot_with_deadline(5, Some(0));
+        let o = s.plan_candidates_req(&stage2_req(
+            100,
+            &snap,
+            vec![make_fact("c1", FactLabel::Baseline, "fp-base", 600_000)],
+            true,
+        ));
+        assert!(o.candidates.is_empty());
+        assert!(starts(&o.planner_cmds).is_empty());
+        assert_eq!(
+            o.planner_cmds,
+            vec![PlannerCmd::Rank {
+                plan_request_id: "p1".into(),
+                facts_refs: vec![],
+                reason: RankReason::BudgetExpired,
+            }]
+        );
+    }
+
+    // (d) Reopening a closed plan ("ほかの道も見る") applies the reopen request's deadline_ms:
+    // shortened deadline shortens the reopened window; deadline_ms = 0 expires without starting.
+    {
+        let mut s = Session::new(SessionConfig::default());
+        let snap_none = snapshot_with_deadline(5, None);
+        let base = make_fact("c1", FactLabel::Baseline, "fp-base", 600_000);
+        let alt = make_fact("alt1", FactLabel::EngineAlternate, "fp-alt1", 630_000);
+        s.plan_candidates(0, None, &snap_none);
+        s.tick(finished(100, "r1", "ok", Some("f1")));
+        // 2 diverse candidates, no avoid targets -> all_done, plan closed (commit_state = Open)
+        let o = s.plan_candidates_req(&stage2_req(
+            100,
+            &snap_none,
+            vec![base.clone(), alt.clone()],
+            false,
+        ));
+        assert_eq!(
+            ranks(&o.planner_cmds),
+            vec![(vec!["f1".into()], RankReason::AllDone)]
+        );
+
+        // Reopen with deadline_ms = 0 -> expires immediately with existing facts_refs, no start
+        let snap_zero = snapshot_with_deadline(5, Some(0));
+        let o = s.plan_candidates_req(&stage2_req(
+            500,
+            &snap_zero,
+            vec![base.clone(), alt.clone()],
+            true,
+        ));
+        assert!(o.candidates.is_empty());
+        assert!(starts(&o.planner_cmds).is_empty());
+        assert!(whats(&o.log).contains(&"comparison_budget_shortened"));
+        assert!(whats(&o.log).contains(&"comparison_budget_expired"));
+        assert_eq!(
+            ranks(&o.planner_cmds),
+            vec![(vec!["f1".into()], RankReason::BudgetExpired)]
+        );
+
+        // Reopen with deadline_ms = 1000 -> shortens reopened long (8000 -> 1000) budget
+        let snap_short = snapshot_with_deadline(5, Some(1_000));
+        let o = s.plan_candidates_req(&stage2_req(600, &snap_short, vec![base, alt], true));
+        assert_eq!(o.candidates.len(), 2);
+        assert_eq!(o.next_wake_mono_ms, Some(1_600));
+        assert!(whats(&o.log).contains(&"comparison_budget_shortened"));
+        assert!(whats(&o.log).contains(&"plan_comparison_reopened"));
+    }
+}
+
+/// 03 §3.1 ("deadline_ms なし"): omitting `budget.deadline_ms` keeps the full distance-class
+/// comparison budget (short = 3000 ms, long = 8000 ms) and emits no shortening log.
+#[test]
+fn budget_deadline_ms_absent_uses_distance_class_budget() {
+    for (eta, expected_budget) in [
+        (Some(1_799), 3_000u64),
+        (Some(1_800), 8_000u64),
+        (None, 8_000u64),
+    ] {
+        let mut s = Session::new(SessionConfig::default());
+        let snap = snapshot_with_deadline(3, None);
+        assert_eq!(snap.budget.deadline_ms, None);
+        let o = s.plan_candidates(100, eta, &snap);
+        assert_eq!(o.candidates.len(), 1);
+        assert_eq!(
+            s.planner().comparison_deadline(),
+            Some(100 + expected_budget)
+        );
+        assert_eq!(o.next_wake_mono_ms, Some(100 + expected_budget));
+        assert!(
+            !whats(&o.log).contains(&"comparison_budget_shortened"),
+            "omitted deadline_ms must not log shortening"
+        );
+
+        let o = s.tick(at(100 + expected_budget - 1));
+        assert!(o.planner_cmds.is_empty());
+
+        let o = s.tick(at(100 + expected_budget));
+        assert!(whats(&o.log).contains(&"comparison_budget_expired"));
+        assert_eq!(
+            ranks(&o.planner_cmds),
+            vec![(vec![], RankReason::BudgetExpired)]
+        );
+    }
+}
