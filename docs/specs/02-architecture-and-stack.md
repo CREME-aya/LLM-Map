@@ -143,3 +143,11 @@ export npm_config_cache="$DEV_EXT/npm-cache"
 - **運用方針**: ユーザーが用意する **専用 Linux マシンまたは Windows (WSL2) Docker 環境** をリリース生成ホストとして固定 Docker/OCI コンテナを実行し、生成した署名付きパックとマニフェストを直接 Cloudflare R2 へアップロードします。
   - **初期計画スペック**: Linux x86_64（またはネイティブ環境）、8 vCPU、**RAM 32 GB 以上、NVMe SSD 空き 150 GB 以上**、初回計算枠 6 時間（実測で RSS 24 GB または scratch 120 GB に迫る場合は 64 GB / 300 GB 級へ引き上げ）。
   - GitHub Actions 標準ランナーは、JSON Schema 適合テスト・小地域フィクスチャテスト・Android AAB の 16 KB アラインメント検証に限定します。
+
+### 3.4 Google Colab と Google Drive の使い方（暫定）
+専用の Linux 機を用意するまでのあいだ、**小さい地域で先に試す場所** として Google Colab を使う。全国のリリース生成（§3.3）の代わりにはしない。
+- **使ってよいこと**：1 県分の固定 PBF から Valhalla のタイル → 経路 1 本 → sidecar → PMTiles までを通し、工程ごとのピーク RSS・一時ディスクのピーク・所要時間を測る（Gate 0 の Day 1、[07 §3.1](07-parameters-and-poc-gates.md)）。この実測値で全国用の機械の構成を決める。
+- **使わないこと**：全国のリリース生成と、Gate 2 の「同じ入力から作り直して SHA-256 が一致する」の判定。Colab は Docker が使えず、割り当てられるメモリ・ディスク・稼働時間も保証されないため（[Colab FAQ](https://research.google.com/colaboratory/faq.html)）。全国のリリース生成は §3.3 の固定 Docker の環境（メイン PC の WSL2、または生成のときだけ借りる Linux VM）で行う。
+- **Docker の代わりに記録すること**：OS とツール（Valhalla のコミット、Planetiler、依存パッケージ）の版、入力 PBF の SHA-256、出力の SHA-256 を、毎回ログに残す。セットアップは 1 本のスクリプトにして、切断されても最初から同じ手順で作り直せるようにする。
+- **Google Drive（1 TB）**：入力 PBF・工程ごとの完成品・ログの **保管先** に使う。生成中の作業領域には使わない（Drive はネットワーク越しのマウントで、Valhalla が大量の小さいファイルを読み書きすると極端に遅くなるため。Drive を増やしても Colab の VM のディスクは増えない）。工程ごとに **ローカル（`/content`）で生成 → 完成品を Drive に移す → ローカルの中間ファイルを消す** を繰り返す。
+- Android の実機での確認（16 KB、PSS、熱、TTS、機内モードでの再計算）は Colab では代わりにならない。
