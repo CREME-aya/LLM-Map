@@ -867,15 +867,18 @@ impl Session {
         self.override_state = OverrideState::Idle;
     }
 
-    /// Speak "この時間内では回避できる経路がありません" once (03 §4.2).
-    fn speak_override_no_route(&mut self, _at: u64) {
-        let token = self.voice.emit_p2(
+    /// Speak "この時間内では回避できる経路がありません" once (03 §4.2, 05 §5).
+    fn speak_override_no_route(&mut self, at: u64) {
+        if let Some(token) = self.voice.emit_p2(
+            at,
             self.current_route_key.as_ref(),
             avoid::OVERRIDE_NO_ROUTE_TEMPLATE_ID,
             BTreeMap::new(),
             &mut self.pending_voice,
-        );
-        self.history.note_p2_token(&token);
+            &mut self.pending_log,
+        ) {
+            self.history.note_p2_token(&token);
+        }
     }
 
     /// `dc_route_commit` guard (team decision 2026-11-25): `route_key` is the one from
@@ -1338,20 +1341,23 @@ impl Session {
         Ok(req_id)
     }
 
-    /// The short fixed phrase for a refused "戻して" (03 §3.1).
+    /// The short fixed phrase for a refused "戻して" (03 §3.1, 05 §5).
     fn undo_refused(&mut self, at: u64, code: RejectCode, log: &mut Vec<LogEvent>) {
         let code_name = match code {
             RejectCode::NoEffect => "NO_EFFECT",
             _ => "NO_PENDING_TARGET",
         };
         log.push(log_at(at, "avoid_undo_refused", Some(code_name.to_owned())));
-        let token = self.voice.emit_p2(
+        if let Some(token) = self.voice.emit_p2(
+            at,
             self.current_route_key.as_ref(),
             avoid::UNDO_UNAVAILABLE_TEMPLATE_ID,
             BTreeMap::new(),
             &mut self.pending_voice,
-        );
-        self.history.note_p2_token(&token);
+            log,
+        ) {
+            self.history.note_p2_token(&token);
+        }
     }
 
     /// `dc_plan_candidates` Stage-1 convenience wrapper (`baseline_facts: None`,
@@ -1704,6 +1710,13 @@ impl Session {
                     self.history.on_tts_stopped(at, &token, &mut extra_log);
                 }
                 EventBody::CallState { active } => {
+                    self.voice.on_call_state(
+                        at,
+                        active,
+                        &mut self.pending_voice,
+                        &mut tick_voice,
+                        &mut extra_log,
+                    );
                     self.history.on_call_state(
                         at,
                         active,
@@ -1713,6 +1726,12 @@ impl Session {
                     );
                 }
                 EventBody::AudioFocusLost {} => {
+                    self.voice.on_audio_focus_lost(
+                        at,
+                        &mut self.pending_voice,
+                        &mut tick_voice,
+                        &mut extra_log,
+                    );
                     self.history.on_audio_focus_lost(
                         at,
                         &mut tick_voice,
@@ -1721,6 +1740,7 @@ impl Session {
                     );
                 }
                 EventBody::AudioFocusGained {} => {
+                    self.voice.on_audio_focus_gained();
                     self.history.on_audio_focus_gained(at, &mut extra_log);
                 }
                 EventBody::HistoryConsent { on } => {
@@ -2569,7 +2589,7 @@ impl Session {
             .saturating_add(earliest)
             .saturating_sub(self.avoid_cfg.voice_lead_ms);
         if now < announce_at {
-            if announce_at < deadline_mono_ms {
+            if announce_at < deadline_mono_ms && !self.voice.is_p2_suppressed() {
                 self.avoid_voice_wake_ms = Some(announce_at);
             }
             return;
@@ -2589,12 +2609,16 @@ impl Session {
             "target_kind".to_owned(),
             VoiceParamValue::enum_str(target_kind.as_str()),
         );
-        let token = self.voice.emit_p2(
+        let Some(token) = self.voice.emit_p2(
+            now,
             Some(&target_route_key),
             TEMPLATE_AVOID_CHIP,
             params,
             &mut self.pending_voice,
-        );
+            log,
+        ) else {
+            return;
+        };
         self.history.note_p2_token(&token);
         if let AvoidState::Offered {
             voice_spoken,
@@ -2627,6 +2651,7 @@ impl Session {
                 ..
             }
         ) && self.avoid_voice_count < self.avoid_cfg.voice_max_per_trip
+            && !self.voice.is_p2_suppressed()
         {
             self.avoid_voice_wake_ms.filter(|&t| t > now)
         } else {
@@ -2802,12 +2827,16 @@ impl Session {
         let mut voice_params = BTreeMap::new();
         voice_params.insert("delta_eta_s".to_owned(), VoiceParamValue::from(delta_eta_s));
         let voice_token = self.voice.emit_p2(
+            now,
             Some(&target.route_key),
             TEMPLATE_OVERRIDE_CONFIRM,
             voice_params,
             &mut self.pending_voice,
+            &mut self.pending_log,
         );
-        self.history.note_p2_token(&voice_token);
+        if let Some(ref tok) = voice_token {
+            self.history.note_p2_token(tok);
+        }
         self.pending_log.push(log_req(
             now,
             "override_confirm_offered",
@@ -2817,7 +2846,7 @@ impl Session {
         self.override_state = OverrideState::Confirming {
             req_id: req_id.clone(),
             target,
-            voice_token: Some(voice_token),
+            voice_token,
         };
         AvoidOfferEvalResult::OverrideOffered {
             confirm_screen_id,
