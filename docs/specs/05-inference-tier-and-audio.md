@@ -109,8 +109,8 @@ Rust の `speak` は文面を持たず、`template_id` と `params` だけを出
 
 | `template_id` | 優先度 | 出す時機 | `params` | 文の例 |
 |---|---|---|---|---|
-| `maneuver_prepare` | P1 | 1 つ先の操作の「準備」時刻（一般道 30 秒 / 高速 60 秒前、`eta_range.typical`、[04 §4.1](04-maneuver-horizon-and-hmi.md)） | `arrow`（`Arrow` の列挙の文字列、例 `right`）、`distance_m`（§4.1 の丸め）、`then_arrow?`・`then_distance_m?`（同じ `group_id` の次の操作があるとき） | 「約 300 m 先、右方向です。そのすぐ先 80 m を左です」 |
-| `maneuver_now` | P1 | 「まもなく」時刻（一般道 8 秒 / 高速 20 秒前）。**`eta_range.earliest` で判定** する（早く着く側に外れても遅れないため。`maneuver_prepare` は `typical`） | `arrow`、`then_arrow?` | 「まもなく右方向です」 |
+| `maneuver_prepare` | P1 | 1 つ先の操作の「準備」時刻（一般道 30 秒 / 高速 60 秒前、`eta_range.typical`、[04 §4.1](04-maneuver-horizon-and-hmi.md)） | `arrow`（`Arrow` の列挙の文字列、例 `right`）、`distance_m`（§4.1 の丸め）、`exit_number?`（`arrow` が `roundabout` で `roundabout_exit_number` があるとき、`1..=255` の整数）、`then_arrow?`・`then_distance_m?`（同じ `group_id` の次の操作があるとき） | 「約 300 m 先、右方向です。そのすぐ先 80 m を左です」 |
+| `maneuver_now` | P1 | 「まもなく」時刻（一般道 8 秒 / 高速 20 秒前）。**`eta_range.earliest` で判定** する（早く着く側に外れても遅れないため。`maneuver_prepare` は `typical`） | `arrow`、`exit_number?`（`arrow` が `roundabout` で `roundabout_exit_number` があるとき、`1..=255` の整数）、`then_arrow?` | 「まもなく右方向です」 |
 | `arrive` | P1 | 目的地の操作の「まもなく」時刻（**準備の案内は出さない**） | なし | 「まもなく目的地です」 |
 | `route_changed` | P1 | 経路を入れ替えた直後（`dc_route_commit` の成功） | `reason`（`reroute` / `avoid` / `override` / `undo`）、`delta_eta_s`（元の残り時間との差、符号付き） | 「新しい経路で案内します」「元の道に戻しました」 |
 | `avoid_chip` | P2 | 回避チップを出したあと、分岐の約 60 秒前に 1 回（1 走行最大 5 回、[04 §4.3](04-maneuver-horizon-and-hmi.md)） | `delta_eta_s`、`target_kind`（`right` / `narrow` / `right_and_narrow`） | 「この先の信号のない右折を避ける道があります。2 分増えます」 |
@@ -121,8 +121,10 @@ Rust の `speak` は文面を持たず、`template_id` と `params` だけを出
 - P3（歴史解説）は `content_ref` で歴史パックの文を読み、この表の定型文は使わない（§6.2）。
 - P0 は Phase 1 では使わない（未検証の危険予測を出さないため、§5 の表）。
 - 文の例は日本語の仮の文。最終的な文言は Kotlin の文字列リソースで決め、画面と音声で同じものを使う。
-- **ロータリー**：`arrow` は `roundabout`。出口の番号（`exit_number`）が分からないときは番号を言わない（§2.1 の「出口番号を補完しない」のとおり）。今の実装は番号を渡していないので、常に番号なしで案内する（暫定）。
-- **`token`（`utterance_token`）の形**：Rust が作る **中身を読まない文字列**（64 文字以下）。Kotlin は `tts_*` イベントで同じ値を返し、等しいかどうかの比較にだけ使う（区切りの意味を解釈しない）。同じ session の中で使い回さない。今の実装の `p3:{trip_id}:{route_revision}:{poi_id}:{seq}` などの形は Rust の内部の都合で、変えてよい。
+- **ロータリー**：`arrow` は `roundabout`。`Maneuver.roundabout_exit_number`（`u8`、`1..=255`、[04 §2.1](04-maneuver-horizon-and-hmi.md)）があるときは `maneuver_prepare` / `maneuver_now` の `params.exit_number`（`1..=255` の整数）として渡し、分からないとき（省略時）は渡さず番号を言わない（[04 §2.1](04-maneuver-horizon-and-hmi.md) の「出口番号を補完しない」のとおり）。
+- **`token`（`utterance_token`）の形**：Rust が作る **中身を読まない文字列**（1〜64 文字、Unicode 文字数で数える）。Kotlin は `tts_*` イベントで同じ値を返し、等しいかどうかの比較にだけ使う（区切りの意味を解釈しない）。同じ session の中で使い回さない。今の Rust 実装の内部形式と 64 文字を超えたときの短縮ルールは次のとおり（いずれも Rust の内部の都合で、上の契約を満たす範囲で変えてよい）：
+  - **P1 / P2（`bounded_token`）**：通常は操作案内 `p1:{trip_id}:{trip_rev}:{route_rev}:{leg}:{ord}:{stage}:{gen}`（`stage` は `prepare` / `now` / `arrive`）、経路変更 `p1:{trip_id}:{trip_rev}:{route_rev}:route_changed:{reason}:{gen}`、P2 `p2:{trip_id}:{route_rev}:{template_id}:{gen}`（`route_key` なしは `p2:0:0:{template_id}:{gen}`）。全体が 64 文字を超えるときは、接頭辞と単調増加の世代番号 `{gen}` を含む末尾を残し、可変部（`trip_id`、`route_key` なしの P2 は `template_id`）を先頭から収まる文字数まで切り詰める。固定部だけで 64 文字を超える場合は、それぞれ `p1:g{gen}` / `p1:rc:{gen}` / `p2:g{gen}`（先頭 64 文字以内）にフォールバックする。
+  - **P3**：通常は `p3:{trip_id}:{route_revision}:{poi_id}:{seq}`（`route_key` なしは `p3:0:{poi_id}:{seq}`）。64 文字を超えるときは `trip_id` と `poi_id` を省いた `p3:{rev}:{seq}`（`route_key` なしは `rev = 0`）に短縮し、それも 64 文字を超える場合は `p3:g{seq}` にフォールバックする（`{seq}` は session 内で単調増加）。
 - **判別タグの名前**：`VoiceCmd` は `voice`、`UiCmd` は `ui`、`PlannerCmd` は `cmd`、`Event` は `kind`、`dc_validate_override` の結果は `result` を正式とする（[ADR-0008](../adr/0008-dc-tick-single-event-entry.md)）。
 - 新しい `template_id` を足すときは、この表に足してから Rust に足す。
 
