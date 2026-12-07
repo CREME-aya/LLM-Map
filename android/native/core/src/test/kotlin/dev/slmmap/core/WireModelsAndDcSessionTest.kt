@@ -159,9 +159,15 @@ class WireModelsAndDcSessionTest {
         }
     }
 
+    private fun repoRoot(): File {
+        val fromProp = System.getProperty("dc.core.repoRoot")
+        val root = if (!fromProp.isNullOrBlank()) File(fromProp) else File("../../..")
+        return root.canonicalFile
+    }
+
     @Test
     fun intentContractFixturesMatchWireModelsAndCodec() {
-        val fixturesDir = File("../../../schema/fixtures").canonicalFile
+        val fixturesDir = File(repoRoot(), "schema/fixtures").canonicalFile
         assertTrue(fixturesDir.isDirectory, "Expected schema/fixtures at $fixturesDir")
 
         val validFiles = File(fixturesDir, "valid")
@@ -185,6 +191,194 @@ class WireModelsAndDcSessionTest {
             val raw = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
             assertFailsWith<IllegalArgumentException>("Expected WireCodec to reject ${file.name}") {
                 WireCodec.decodeIntentContract(raw)
+            }
+        }
+    }
+
+    @Test
+    fun tickInputFixturesRoundTripAndRejectInvalid() {
+        val root = repoRoot()
+        val fixturesDir = File(root, "schema/fixtures")
+
+        val validFiles = File(fixturesDir, "valid")
+            .listFiles { f -> f.name.startsWith("tick.input.") && f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(validFiles.size >= 3, "Expected >= 3 valid tick.input fixtures, got ${validFiles.size}")
+        for (file in validFiles) {
+            val raw = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            val decoded = WireCodec.decodeTickInput(raw)
+            val reEncoded = WireCodec.encodeTickInputObject(decoded, omitEmptyEvents = !raw.containsKey("events"))
+            assertEquals(raw, reEncoded, "Exact TickInput round-trip failed for ${file.name}")
+            // Explicit-events encoding also round-trips back to the same typed model.
+            val withEvents = WireCodec.encodeTickInputObject(decoded, omitEmptyEvents = false)
+            assertEquals(decoded, WireCodec.decodeTickInput(withEvents), "Decoded equality failed for ${file.name}")
+        }
+
+        val invalidFiles = File(fixturesDir, "invalid")
+            .listFiles { f -> f.name.startsWith("tick.input.") && f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(invalidFiles.size >= 13, "Expected >= 13 invalid tick.input fixtures, got ${invalidFiles.size}")
+        for (file in invalidFiles) {
+            val raw = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            assertFailsWith<IllegalArgumentException>("Expected WireCodec.decodeTickInput to reject ${file.name}") {
+                WireCodec.decodeTickInput(raw)
+            }
+        }
+
+        // Also round-trip every TickInput inside core-rust/tests/fixtures/tick and route fixtures.
+        var replayTickInputs = 0
+        val tickReplayFiles = File(root, "core-rust/tests/fixtures/tick")
+            .listFiles { f -> f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(tickReplayFiles.size >= 9, "Expected >= 9 tick replay fixtures")
+        for (file in tickReplayFiles) {
+            val fx = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            for (stepEl in fx["steps"]!!.jsonArray) {
+                val step = stepEl.jsonObject
+                if (step["step"]!!.jsonPrimitive.content == "tick") {
+                    val rawInput = step["input"]!!.jsonObject
+                    val decoded = WireCodec.decodeTickInput(rawInput)
+                    val reEncoded = WireCodec.encodeTickInputObject(decoded, omitEmptyEvents = !rawInput.containsKey("events"))
+                    assertEquals(rawInput, reEncoded, "Tick replay input round-trip failed in ${file.name}")
+                    replayTickInputs += 1
+                }
+            }
+        }
+        val routeReplayFiles = File(root, "core-rust/tests/fixtures/route")
+            .listFiles { f -> f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(routeReplayFiles.size >= 10, "Expected >= 10 route fixtures")
+        for (file in routeReplayFiles) {
+            val fx = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            val ticks = fx["ticks"]?.jsonArray ?: continue
+            for (tickEl in ticks) {
+                val rawInput = tickEl.jsonObject["input"]!!.jsonObject
+                val decoded = WireCodec.decodeTickInput(rawInput)
+                val reEncoded = WireCodec.encodeTickInputObject(decoded, omitEmptyEvents = !rawInput.containsKey("events"))
+                assertEquals(rawInput, reEncoded, "Route replay input round-trip failed in ${file.name}")
+                replayTickInputs += 1
+            }
+        }
+        assertTrue(replayTickInputs >= 1000, "Expected >= 1000 replay TickInputs checked, got $replayTickInputs")
+    }
+
+    @Test
+    fun tickOutputFixturesRoundTripAndRejectInvalid() {
+        val root = repoRoot()
+        val fixturesDir = File(root, "schema/fixtures")
+
+        val validFiles = File(fixturesDir, "valid")
+            .listFiles { f -> f.name.startsWith("tick.output.") && f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(validFiles.size >= 2, "Expected >= 2 valid tick.output fixtures, got ${validFiles.size}")
+        for (file in validFiles) {
+            val raw = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            val decoded = WireCodec.decodeTickOutput(raw)
+            val reEncoded = WireCodec.encodeTickOutput(decoded)
+            assertEquals(raw, reEncoded, "Exact TickOutput round-trip failed for ${file.name}")
+        }
+
+        val invalidFiles = File(fixturesDir, "invalid")
+            .listFiles { f -> f.name.startsWith("tick.output.") && f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(invalidFiles.size >= 23, "Expected >= 23 invalid tick.output fixtures, got ${invalidFiles.size}")
+        for (file in invalidFiles) {
+            val raw = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            assertFailsWith<IllegalArgumentException>("Expected WireCodec.decodeTickOutput to reject ${file.name}") {
+                WireCodec.decodeTickOutput(raw)
+            }
+        }
+
+        // Also round-trip every expect_cmds PlannerCmd in core-rust/tests/fixtures/tick/*.json.
+        var plannerCmdCount = 0
+        val tickReplayFiles = File(root, "core-rust/tests/fixtures/tick")
+            .listFiles { f -> f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        for (file in tickReplayFiles) {
+            val fx = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            for (stepEl in fx["steps"]!!.jsonArray) {
+                val expectCmds = stepEl.jsonObject["expect_cmds"]?.jsonArray ?: continue
+                for (cmdEl in expectCmds) {
+                    val rawCmd = cmdEl.jsonObject
+                    val decoded = WireCodec.decodePlannerCmd(rawCmd)
+                    val reEncoded = WireCodec.encodePlannerCmd(decoded)
+                    assertEquals(rawCmd, reEncoded, "PlannerCmd round-trip failed in ${file.name}")
+                    plannerCmdCount += 1
+                }
+            }
+        }
+        assertTrue(plannerCmdCount >= 6, "Expected >= 6 PlannerCmd fixtures checked, got $plannerCmdCount")
+    }
+
+    @Test
+    fun routeBundleFixturesRoundTripAndRejectInvalid() {
+        val root = repoRoot()
+        val fixturesDir = File(root, "schema/fixtures")
+
+        val validFiles = File(fixturesDir, "valid")
+            .listFiles { f -> f.name.startsWith("route-bundle.") && f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(validFiles.size >= 2, "Expected >= 2 valid route-bundle fixtures, got ${validFiles.size}")
+        for (file in validFiles) {
+            val raw = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            val decoded = WireCodec.decodeRouteBundle(raw)
+            val reEncoded = WireCodec.encodeRouteBundle(decoded)
+            assertEquals(raw, reEncoded, "Exact RouteBundle round-trip failed for ${file.name}")
+        }
+
+        // Round-trip every bundle inside core-rust/tests/fixtures/route/*.json as well.
+        val routeFixtureFiles = File(root, "core-rust/tests/fixtures/route")
+            .listFiles { f -> f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(routeFixtureFiles.size >= 10, "Expected >= 10 route fixture bundles")
+        for (file in routeFixtureFiles) {
+            val fx = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            val rawBundle = fx["bundle"]!!.jsonObject
+            val decoded = WireCodec.decodeRouteBundle(rawBundle)
+            val reEncoded = WireCodec.encodeRouteBundle(decoded)
+            assertEquals(rawBundle, reEncoded, "Route fixture bundle round-trip failed for ${file.name}")
+        }
+
+        // Verify resetBundleRouteRevisionToZero restores route-bundle.min.json after stamping revision "7".
+        val minRaw = Json.parseToJsonElement(File(fixturesDir, "valid/route-bundle.min.json").readText(Charsets.UTF_8)).jsonObject
+        val minTyped = WireCodec.decodeRouteBundle(minRaw)
+        val stampedRev7 = minTyped.copy(
+            routeKey = minTyped.routeKey.copy(routeRevision = "7"),
+            legs = minTyped.legs.map { leg ->
+                leg.copy(
+                    maneuvers = leg.maneuvers.map { m ->
+                        m.copy(id = m.id.copy(routeKey = m.id.routeKey.copy(routeRevision = "7")))
+                    },
+                )
+            },
+        )
+        val stampedBytes = WireCodec.encodeRouteBundle(stampedRev7).toString().toByteArray(Charsets.UTF_8)
+        assertFailsWith<IllegalArgumentException>("Non-zero revision bundle must fail strict decode") {
+            WireCodec.decodeRouteBundle(Json.parseToJsonElement(String(stampedBytes, Charsets.UTF_8)).jsonObject)
+        }
+        val resetBytes = WireCodec.resetBundleRouteRevisionToZero(stampedBytes)
+        val resetObj = Json.parseToJsonElement(String(resetBytes, Charsets.UTF_8)).jsonObject
+        assertEquals(minRaw, resetObj)
+        assertEquals(minTyped, WireCodec.decodeRouteBundle(resetObj))
+
+        val invalidFiles = File(fixturesDir, "invalid")
+            .listFiles { f -> f.name.startsWith("route-bundle.") && f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(invalidFiles.size >= 11, "Expected >= 11 invalid route-bundle fixtures, got ${invalidFiles.size}")
+        for (file in invalidFiles) {
+            val raw = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            assertFailsWith<IllegalArgumentException>("Expected WireCodec.decodeRouteBundle to reject ${file.name}") {
+                WireCodec.decodeRouteBundle(raw)
             }
         }
     }

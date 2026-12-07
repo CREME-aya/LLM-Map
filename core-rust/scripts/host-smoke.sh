@@ -10,11 +10,7 @@ NB="$ROOT/crates/native-bindings"
 OUT="$ROOT/target/host-smoke"
 mkdir -p "$OUT"
 
-cargo build --manifest-path "$ROOT/Cargo.toml" -p native-bindings
-case "$(uname -s)" in
-  Darwin) LIB="$ROOT/target/debug/libdc_core.dylib" ;;
-  *)      LIB="$ROOT/target/debug/libdc_core.so" ;;
-esac
+LIB="$(bash "$ROOT/scripts/build-jni-host.sh")"
 
 echo "== C ABI smoke"
 cc -std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -I "$NB/include" "$NB/tests/c/abi_smoke.c" \

@@ -136,12 +136,12 @@ data class Fix(
         require(atMonoMs >= 0L) { "atMonoMs must be >= 0: $atMonoMs" }
         require(latE7 in -900_000_000..900_000_000) { "latE7 out of range: $latE7" }
         require(lonE7 in -1_800_000_000..1_800_000_000) { "lonE7 out of range: $lonE7" }
-        require(accCm >= 0L) { "accCm must be >= 0: $accCm" }
+        require(accCm in 0L..RouteChunk.U32_MAX) { "accCm out of u32 range: $accCm" }
         if (bearingCdeg != null) {
             require(bearingCdeg in 0..35_999) { "bearingCdeg out of range (0..35999): $bearingCdeg" }
         }
         if (speedCmS != null) {
-            require(speedCmS >= 0L) { "speedCmS must be >= 0: $speedCmS" }
+            require(speedCmS in 0L..RouteChunk.U32_MAX) { "speedCmS out of u32 range: $speedCmS" }
         }
     }
 
@@ -294,17 +294,38 @@ enum class UserTapAction(val wireValue: String) {
     CONFIRM("confirm"),
     AVOID("avoid"),
     UNDO("undo"),
+    ;
+
+    companion object {
+        fun fromWire(value: String): UserTapAction =
+            entries.firstOrNull { it.wireValue == value }
+                ?: throw IllegalArgumentException("Unknown UserTapAction: $value")
+    }
 }
 
 enum class AsrTextClass(val wireValue: String) {
     DICT("dict"),
     NATURAL("natural"),
+    ;
+
+    companion object {
+        fun fromWire(value: String): AsrTextClass =
+            entries.firstOrNull { it.wireValue == value }
+                ?: throw IllegalArgumentException("Unknown AsrTextClass: $value")
+    }
 }
 
 enum class OverrideReadyStatus(val wireValue: String) {
     OK("ok"),
     TIMEOUT("timeout"),
     ERROR("error"),
+    ;
+
+    companion object {
+        fun fromWire(value: String): OverrideReadyStatus =
+            entries.firstOrNull { it.wireValue == value }
+                ?: throw IllegalArgumentException("Unknown OverrideReadyStatus: $value")
+    }
 }
 
 /**
@@ -357,7 +378,21 @@ sealed interface TickEventPayload {
 data class StampedTickEvent(
     val atMonoMs: Long,
     val payload: TickEventPayload,
-)
+) {
+    init {
+        require(atMonoMs >= 0L) { "atMonoMs must be >= 0: $atMonoMs" }
+    }
+}
+
+data class TickInput(
+    val nowMonoMs: Long,
+    val fix: Fix? = null,
+    val events: List<StampedTickEvent> = emptyList(),
+) {
+    init {
+        require(nowMonoMs >= 0L) { "nowMonoMs must be >= 0: $nowMonoMs" }
+    }
+}
 
 sealed interface VoiceCmd {
     val token: String
@@ -485,6 +520,13 @@ object WireCodec {
         "merge_penalty_permille",
         "max_detour_ratio_permille",
     )
+    private val FIX_REQUIRED_KEYS = setOf("at_mono_ms", "lat_e7", "lon_e7", "acc_cm")
+    private val FIX_ALLOWED_KEYS = FIX_REQUIRED_KEYS + setOf("bearing_cdeg", "speed_cm_s")
+    private val TICK_INPUT_REQUIRED_KEYS = setOf("now_mono_ms")
+    private val TICK_INPUT_ALLOWED_KEYS = setOf("now_mono_ms", "fix", "events")
+    private val TICK_OUTPUT_REQUIRED_KEYS = setOf("voice_cmds", "ui_cmds", "planner_cmds", "next_wake_mono_ms", "log")
+    private val TICK_OUTPUT_ALLOWED_KEYS = TICK_OUTPUT_REQUIRED_KEYS + setOf("horizon")
+    private val VOICE_PARAM_ENUM_REGEX = Regex("^[a-z][a-z0-9_]*$")
 
     fun encodeRouteKey(key: RouteKey): JsonObject = buildJsonObject {
         put("trip_id", key.tripId)
@@ -500,13 +542,21 @@ object WireCodec {
         graphVersion = obj.requireString("graph_version"),
     )
 
-    private fun decodeRouteKeyStrict(obj: JsonObject): RouteKey {
+    internal fun decodeRouteKeyStrict(obj: JsonObject): RouteKey {
         requireExactKeys(obj, ROUTE_KEY_KEYS, "RouteKey")
+        val tripId = obj.requireStrictString("trip_id")
+        val tripRevision = obj.requireStrictString("trip_revision")
+        val routeRevision = obj.requireStrictString("route_revision")
+        val graphVersion = obj.requireStrictString("graph_version")
+        require(tripId.isNotEmpty()) { "RouteKey.trip_id must not be empty" }
+        require(graphVersion.isNotEmpty()) { "RouteKey.graph_version must not be empty" }
+        require(IntentContract.isValidU64Str(tripRevision)) { "RouteKey.trip_revision invalid U64Str: $tripRevision" }
+        require(IntentContract.isValidU64Str(routeRevision)) { "RouteKey.route_revision invalid U64Str: $routeRevision" }
         return RouteKey(
-            tripId = obj.requireStrictString("trip_id"),
-            tripRevision = obj.requireStrictString("trip_revision"),
-            routeRevision = obj.requireStrictString("route_revision"),
-            graphVersion = obj.requireStrictString("graph_version"),
+            tripId = tripId,
+            tripRevision = tripRevision,
+            routeRevision = routeRevision,
+            graphVersion = graphVersion,
         )
     }
 
@@ -572,14 +622,155 @@ object WireCodec {
         if (fix.speedCmS != null) put("speed_cm_s", fix.speedCmS)
     }
 
-    fun decodeFix(obj: JsonObject): Fix = Fix(
-        atMonoMs = obj.requireLong("at_mono_ms"),
-        latE7 = obj.requireInt("lat_e7"),
-        lonE7 = obj.requireInt("lon_e7"),
-        accCm = obj.requireLong("acc_cm"),
-        bearingCdeg = obj["bearing_cdeg"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.int,
-        speedCmS = obj["speed_cm_s"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.long,
-    )
+    fun decodeFix(obj: JsonObject): Fix {
+        requireKeysInRange(obj, FIX_REQUIRED_KEYS, FIX_ALLOWED_KEYS, "Fix")
+        val bearing = if ("bearing_cdeg" in obj) {
+            requireStrictInt(obj, "bearing_cdeg")
+        } else {
+            null
+        }
+        val speed = if ("speed_cm_s" in obj) {
+            requireStrictU32(obj, "speed_cm_s")
+        } else {
+            null
+        }
+        return Fix(
+            atMonoMs = requireStrictNonNegativeLong(obj, "at_mono_ms"),
+            latE7 = requireStrictInt(obj, "lat_e7"),
+            lonE7 = requireStrictInt(obj, "lon_e7"),
+            accCm = requireStrictU32(obj, "acc_cm"),
+            bearingCdeg = bearing,
+            speedCmS = speed,
+        )
+    }
+
+    fun decodeEvent(obj: JsonObject): StampedTickEvent {
+        val atMonoMs = requireStrictNonNegativeLong(obj, "at_mono_ms")
+        val kind = requireStrictString(obj, "kind")
+        val payload: TickEventPayload = when (kind) {
+            "tts_started" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "token"), "Event.tts_started")
+                TickEventPayload.TtsStarted(token = requireStrictString(obj, "token"))
+            }
+            "tts_done" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "token"), "Event.tts_done")
+                TickEventPayload.TtsDone(token = requireStrictString(obj, "token"))
+            }
+            "tts_stopped" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "token"), "Event.tts_stopped")
+                TickEventPayload.TtsStopped(token = requireStrictString(obj, "token"))
+            }
+            "asr_started" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "utterance_id"), "Event.asr_started")
+                TickEventPayload.AsrStarted(utteranceId = requireStrictString(obj, "utterance_id"))
+            }
+            "asr_result" -> {
+                requireKeysInRange(
+                    obj,
+                    required = setOf("at_mono_ms", "kind", "utterance_id", "text_class"),
+                    allowed = setOf("at_mono_ms", "kind", "utterance_id", "text_class", "dict_norm"),
+                    typeName = "Event.asr_result",
+                )
+                TickEventPayload.AsrResult(
+                    utteranceId = requireStrictString(obj, "utterance_id"),
+                    textClass = AsrTextClass.fromWire(requireStrictString(obj, "text_class")),
+                    dictNorm = if ("dict_norm" in obj) requireStrictString(obj, "dict_norm") else null,
+                )
+            }
+            "asr_failed" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "utterance_id"), "Event.asr_failed")
+                TickEventPayload.AsrFailed(utteranceId = requireStrictString(obj, "utterance_id"))
+            }
+            "override_ready" -> {
+                requireKeysInRange(
+                    obj,
+                    required = setOf("at_mono_ms", "kind", "utterance_id", "status", "confirm_screen_id"),
+                    allowed = setOf("at_mono_ms", "kind", "utterance_id", "override_id", "status", "confirm_screen_id"),
+                    typeName = "Event.override_ready",
+                )
+                TickEventPayload.OverrideReady(
+                    utteranceId = requireStrictString(obj, "utterance_id"),
+                    overrideId = if ("override_id" in obj) requireStrictString(obj, "override_id") else null,
+                    status = OverrideReadyStatus.fromWire(requireStrictString(obj, "status")),
+                    confirmScreenId = requireStrictString(obj, "confirm_screen_id"),
+                )
+            }
+            "user_tap" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "target_id", "action"), "Event.user_tap")
+                TickEventPayload.UserTap(
+                    targetId = requireStrictString(obj, "target_id"),
+                    action = UserTapAction.fromWire(requireStrictString(obj, "action")),
+                )
+            }
+            "thermal" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "status"), "Event.thermal")
+                TickEventPayload.Thermal(status = ThermalStatus.fromWire(requireStrictString(obj, "status")))
+            }
+            "low_memory" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind"), "Event.low_memory")
+                TickEventPayload.LowMemory
+            }
+            "inference_down" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "reason"), "Event.inference_down")
+                TickEventPayload.InferenceDown(reason = requireStrictString(obj, "reason"))
+            }
+            "inference_up" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "tier"), "Event.inference_up")
+                val tier = requireStrictInt(obj, "tier")
+                require(tier in 0..255) { "Event.inference_up.tier out of range (0..255): $tier" }
+                TickEventPayload.InferenceUp(tier = tier)
+            }
+            "audio_focus_lost" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind"), "Event.audio_focus_lost")
+                TickEventPayload.AudioFocusLost
+            }
+            "audio_focus_gained" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind"), "Event.audio_focus_gained")
+                TickEventPayload.AudioFocusGained
+            }
+            "call_state" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "active"), "Event.call_state")
+                TickEventPayload.CallState(active = requireStrictBoolean(obj, "active"))
+            }
+            "search_finished" -> {
+                requireKeysInRange(
+                    obj,
+                    required = setOf("at_mono_ms", "kind", "req_id", "route_key", "graph_version", "outcome", "engine_ms"),
+                    allowed = setOf(
+                        "at_mono_ms",
+                        "kind",
+                        "req_id",
+                        "route_key",
+                        "graph_version",
+                        "outcome",
+                        "facts_ref",
+                        "base_facts_ref",
+                        "engine_ms",
+                    ),
+                    typeName = "Event.search_finished",
+                )
+                TickEventPayload.SearchFinished(
+                    reqId = requireStrictString(obj, "req_id"),
+                    routeKey = decodeRouteKeyStrict(requireObject(obj, "route_key")),
+                    graphVersion = requireStrictString(obj, "graph_version"),
+                    outcome = SearchOutcome.fromWire(requireStrictString(obj, "outcome")),
+                    factsRef = if ("facts_ref" in obj) requireStrictString(obj, "facts_ref") else null,
+                    baseFactsRef = if ("base_facts_ref" in obj) requireStrictString(obj, "base_facts_ref") else null,
+                    engineMs = requireStrictNonNegativeLong(obj, "engine_ms"),
+                )
+            }
+            "engine_reset" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind"), "Event.engine_reset")
+                TickEventPayload.EngineReset
+            }
+            "history_consent" -> {
+                requireExactKeys(obj, setOf("at_mono_ms", "kind", "on"), "Event.history_consent")
+                TickEventPayload.HistoryConsent(on = requireStrictBoolean(obj, "on"))
+            }
+            else -> throw IllegalArgumentException("Unknown Event kind: $kind")
+        }
+        return StampedTickEvent(atMonoMs = atMonoMs, payload = payload)
+    }
 
     fun encodeEvent(event: StampedTickEvent): JsonObject = buildJsonObject {
         put("at_mono_ms", event.atMonoMs)
@@ -667,10 +858,15 @@ object WireCodec {
         }
     }
 
-    fun encodeTickInput(nowMonoMs: Long, fix: Fix?, events: List<StampedTickEvent>): ByteArray {
-        val obj = buildJsonObject {
-            put("now_mono_ms", nowMonoMs)
-            if (fix != null) put("fix", encodeFix(fix))
+    fun encodeTickInputObject(
+        nowMonoMs: Long,
+        fix: Fix?,
+        events: List<StampedTickEvent>,
+        omitEmptyEvents: Boolean = false,
+    ): JsonObject = buildJsonObject {
+        put("now_mono_ms", nowMonoMs)
+        if (fix != null) put("fix", encodeFix(fix))
+        if (!omitEmptyEvents || events.isNotEmpty()) {
             put(
                 "events",
                 buildJsonArray {
@@ -678,8 +874,34 @@ object WireCodec {
                 },
             )
         }
-        return obj.toString().toByteArray(Charsets.UTF_8)
     }
+
+    fun encodeTickInputObject(input: TickInput, omitEmptyEvents: Boolean = false): JsonObject =
+        encodeTickInputObject(input.nowMonoMs, input.fix, input.events, omitEmptyEvents)
+
+    fun encodeTickInput(nowMonoMs: Long, fix: Fix?, events: List<StampedTickEvent>): ByteArray =
+        encodeTickInputObject(nowMonoMs, fix, events).toString().toByteArray(Charsets.UTF_8)
+
+    fun encodeTickInput(input: TickInput): ByteArray =
+        encodeTickInput(input.nowMonoMs, input.fix, input.events)
+
+    fun decodeTickInput(obj: JsonObject): TickInput {
+        requireKeysInRange(obj, TICK_INPUT_REQUIRED_KEYS, TICK_INPUT_ALLOWED_KEYS, "TickInput")
+        val nowMonoMs = requireStrictNonNegativeLong(obj, "now_mono_ms")
+        val fix = if ("fix" in obj) decodeFix(requireObject(obj, "fix")) else null
+        val events = if ("events" in obj) {
+            requireArray(obj, "events").map { decodeEvent(it.jsonObject) }
+        } else {
+            emptyList()
+        }
+        return TickInput(nowMonoMs = nowMonoMs, fix = fix, events = events)
+    }
+
+    fun decodeRouteBundle(obj: JsonObject, requireZeroRevision: Boolean = true): RouteBundle =
+        RouteBundleCodec.decode(obj, requireZeroRevision = requireZeroRevision)
+
+    fun encodeRouteBundle(bundle: RouteBundle): JsonObject =
+        RouteBundleCodec.encode(bundle)
 
     fun decodeEnvelope(bytes: ByteArray): DcEnvelope {
         val root = json.parseToJsonElement(String(bytes, Charsets.UTF_8)).jsonObject
@@ -698,13 +920,25 @@ object WireCodec {
     }
 
     fun decodeTickOutput(data: JsonElement): TickOutput {
-        val obj = data.jsonObject
-        val horizon = obj["horizon"]?.takeUnless { it is JsonNull }?.jsonObject
-        val voiceCmds = obj["voice_cmds"]?.jsonArray?.map { decodeVoiceCmd(it.jsonObject) }.orEmpty()
-        val uiCmds = obj["ui_cmds"]?.jsonArray?.map { decodeUiCmd(it.jsonObject) }.orEmpty()
-        val plannerCmds = obj["planner_cmds"]?.jsonArray?.map { decodePlannerCmd(it.jsonObject) }.orEmpty()
-        val nextWake = obj["next_wake_mono_ms"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.longOrNull
-        val log = obj["log"]?.jsonArray?.map { decodeLogEvent(it.jsonObject) }.orEmpty()
+        val obj = data as? JsonObject ?: throw IllegalArgumentException("TickOutput must be a JSON object")
+        requireKeysInRange(obj, TICK_OUTPUT_REQUIRED_KEYS, TICK_OUTPUT_ALLOWED_KEYS, "TickOutput")
+        val horizon = if ("horizon" in obj) {
+            val h = obj["horizon"]!!
+            if (h is JsonNull) null else (h as? JsonObject ?: throw IllegalArgumentException("horizon must be a JSON object"))
+        } else {
+            null
+        }
+        val voiceCmds = requireArray(obj, "voice_cmds").map { decodeVoiceCmd(it.jsonObject) }
+        val uiCmds = requireArray(obj, "ui_cmds").map { decodeUiCmd(it.jsonObject) }
+        val plannerCmds = requireArray(obj, "planner_cmds").map { decodePlannerCmd(it.jsonObject) }
+        val nextWakeEl = obj["next_wake_mono_ms"]
+            ?: throw IllegalArgumentException("TickOutput missing required field 'next_wake_mono_ms'")
+        val nextWake = if (nextWakeEl is JsonNull) {
+            null
+        } else {
+            requireStrictNonNegativeLongElement(nextWakeEl, "next_wake_mono_ms")
+        }
+        val log = requireArray(obj, "log").map { decodeLogEvent(it.jsonObject) }
         return TickOutput(
             horizon = horizon,
             voiceCmds = voiceCmds,
@@ -713,6 +947,19 @@ object WireCodec {
             nextWakeMonoMs = nextWake,
             log = log,
         )
+    }
+
+    fun encodeTickOutput(output: TickOutput): JsonObject = buildJsonObject {
+        if (output.horizon != null) put("horizon", output.horizon)
+        put("voice_cmds", buildJsonArray { output.voiceCmds.forEach { add(encodeVoiceCmd(it)) } })
+        put("ui_cmds", buildJsonArray { output.uiCmds.forEach { add(encodeUiCmd(it)) } })
+        put("planner_cmds", buildJsonArray { output.plannerCmds.forEach { add(encodePlannerCmd(it)) } })
+        if (output.nextWakeMonoMs != null) {
+            put("next_wake_mono_ms", output.nextWakeMonoMs)
+        } else {
+            put("next_wake_mono_ms", JsonNull)
+        }
+        put("log", buildJsonArray { output.log.forEach { add(encodeLogEvent(it)) } })
     }
 
     fun decodePlanCandidatesOutput(data: JsonElement): PlanCandidatesOutput {
@@ -911,19 +1158,57 @@ object WireCodec {
         }
     }
 
-    private fun decodeVoiceCmd(obj: JsonObject): VoiceCmd {
-        val voice = obj.requireString("voice")
-        val token = obj.requireString("token")
+    fun decodeVoiceCmd(obj: JsonObject): VoiceCmd {
+        val voice = requireStrictString(obj, "voice")
+        val token = requireStrictString(obj, "token")
         return when (voice) {
-            "stop" -> VoiceCmd.Stop(token = token)
+            "stop" -> {
+                requireExactKeys(obj, setOf("voice", "token"), "VoiceCmd.stop")
+                VoiceCmd.Stop(token = token)
+            }
             "speak" -> {
-                val priority = VoicePriority.fromWire(obj.requireString("priority"))
-                val contentRef = obj["content_ref"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
-                if (contentRef != null) {
-                    VoiceCmd.SpeakContent(token = token, priority = priority, contentRef = contentRef)
+                val hasTemplate = "template_id" in obj
+                val hasContentRef = "content_ref" in obj
+                require(hasTemplate xor hasContentRef) {
+                    "VoiceCmd.speak must carry either template_id or content_ref (mutually exclusive)"
+                }
+                val priority = VoicePriority.fromWire(requireStrictString(obj, "priority"))
+                if (hasContentRef) {
+                    requireExactKeys(obj, setOf("voice", "token", "priority", "content_ref"), "VoiceCmd.speak(content_ref)")
+                    require(priority == VoicePriority.P3) {
+                        "VoiceCmd.speak with content_ref is restricted to priority p3, got ${priority.wireValue}"
+                    }
+                    VoiceCmd.SpeakContent(
+                        token = token,
+                        priority = priority,
+                        contentRef = requireStrictString(obj, "content_ref"),
+                    )
                 } else {
-                    val templateId = obj.requireString("template_id")
-                    val params = obj["params"]?.jsonObject?.mapValues { (_, v) -> v.jsonPrimitive }.orEmpty()
+                    requireExactKeys(
+                        obj,
+                        setOf("voice", "token", "priority", "template_id", "params"),
+                        "VoiceCmd.speak(template_id)",
+                    )
+                    val templateId = requireStrictString(obj, "template_id")
+                    val paramsObj = requireObject(obj, "params")
+                    val params = LinkedHashMap<String, JsonPrimitive>(paramsObj.size)
+                    for ((k, v) in paramsObj) {
+                        val prim = v as? JsonPrimitive
+                            ?: throw IllegalArgumentException("VoiceCmd.params['$k'] must be a primitive")
+                        if (prim is JsonNull) {
+                            throw IllegalArgumentException("VoiceCmd.params['$k'] must not be null")
+                        }
+                        if (prim.isString) {
+                            require(VOICE_PARAM_ENUM_REGEX.matches(prim.content)) {
+                                "VoiceCmd.params['$k'] string must be snake_case enum, got '${prim.content}'"
+                            }
+                        } else {
+                            require(prim.content.toLongOrNull() != null) {
+                                "VoiceCmd.params['$k'] non-string value must be an integer, got '${prim.content}'"
+                            }
+                        }
+                        params[k] = prim
+                    }
                     VoiceCmd.SpeakTemplate(
                         token = token,
                         priority = priority,
@@ -936,104 +1221,313 @@ object WireCodec {
         }
     }
 
-    private fun decodeUiCmd(obj: JsonObject): UiCmd = when (val ui = obj.requireString("ui")) {
-        "show_confirm" -> UiCmd.ShowConfirm(
-            confirmScreenId = obj.requireString("confirm_screen_id"),
-            overrideId = obj.requireString("override_id"),
-            expiresAtMonoMs = obj.requireLong("expires_at_mono_ms"),
-        )
-        "dismiss" -> UiCmd.Dismiss(
-            targetId = obj.requireString("target_id"),
-            reason = DismissReason.fromWire(obj.requireString("reason")),
-        )
-        "save_for_later" -> UiCmd.SaveForLater(
-            poiId = obj.requireString("poi_id"),
-            reason = SaveForLaterReason.fromWire(obj.requireString("reason")),
-        )
+    fun encodeVoiceCmd(cmd: VoiceCmd): JsonObject = buildJsonObject {
+        when (cmd) {
+            is VoiceCmd.Stop -> {
+                put("voice", "stop")
+                put("token", cmd.token)
+            }
+            is VoiceCmd.SpeakTemplate -> {
+                put("voice", "speak")
+                put("token", cmd.token)
+                put("priority", cmd.priority.wireValue)
+                put("template_id", cmd.templateId)
+                put("params", buildJsonObject { cmd.params.forEach { (k, v) -> put(k, v) } })
+            }
+            is VoiceCmd.SpeakContent -> {
+                put("voice", "speak")
+                put("token", cmd.token)
+                put("priority", cmd.priority.wireValue)
+                put("content_ref", cmd.contentRef)
+            }
+        }
+    }
+
+    fun decodeUiCmd(obj: JsonObject): UiCmd = when (val ui = requireStrictString(obj, "ui")) {
+        "show_confirm" -> {
+            requireExactKeys(
+                obj,
+                setOf("ui", "confirm_screen_id", "override_id", "expires_at_mono_ms"),
+                "UiCmd.show_confirm",
+            )
+            UiCmd.ShowConfirm(
+                confirmScreenId = requireStrictString(obj, "confirm_screen_id"),
+                overrideId = requireStrictString(obj, "override_id"),
+                expiresAtMonoMs = requireStrictNonNegativeLong(obj, "expires_at_mono_ms"),
+            )
+        }
+        "dismiss" -> {
+            requireExactKeys(obj, setOf("ui", "target_id", "reason"), "UiCmd.dismiss")
+            UiCmd.Dismiss(
+                targetId = requireStrictString(obj, "target_id"),
+                reason = DismissReason.fromWire(requireStrictString(obj, "reason")),
+            )
+        }
+        "save_for_later" -> {
+            requireExactKeys(obj, setOf("ui", "poi_id", "reason"), "UiCmd.save_for_later")
+            UiCmd.SaveForLater(
+                poiId = requireStrictString(obj, "poi_id"),
+                reason = SaveForLaterReason.fromWire(requireStrictString(obj, "reason")),
+            )
+        }
         else -> throw IllegalArgumentException("Unknown UiCmd tag: $ui")
     }
 
-    private fun decodePlannerCmd(obj: JsonObject): PlannerCmd = when (val cmd = obj.requireString("cmd")) {
-        "start" -> PlannerCmd.Start(
-            reqId = obj.requireString("req_id"),
-            priority = SearchPriority.fromWire(obj.requireString("priority")),
-            distanceClass = DistanceClass.fromWire(obj.requireString("distance_class")),
-            routeKey = decodeRouteKey(obj.requireObject("route_key")),
-            graphVersion = obj.requireString("graph_version"),
-            candidateId = obj["candidate_id"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull,
-            fix = obj["fix"]?.takeUnless { it is JsonNull }?.jsonObject?.let(::decodeFix),
-        )
-        "cancel" -> PlannerCmd.Cancel(reqId = obj.requireString("req_id"))
-        "rank" -> PlannerCmd.Rank(
-            planRequestId = obj.requireString("plan_request_id"),
-            factsRefs = obj["facts_refs"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty(),
-            reason = RankReason.fromWire(obj.requireString("reason")),
-        )
-        "commit" -> PlannerCmd.Commit(
-            reqId = obj.requireString("req_id"),
-            routeKey = decodeRouteKey(obj.requireObject("route_key")),
-            undoReqId = obj["undo_req_id"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull,
-        )
-        "cancel_commit" -> PlannerCmd.CancelCommit(reqId = obj.requireString("req_id"))
-        "evaluate_offer" -> PlannerCmd.EvaluateOffer(
-            reqId = obj.requireString("req_id"),
-            factsRef = obj.requireString("facts_ref"),
-            baseFactsRef = obj.requireString("base_facts_ref"),
-        )
+    fun encodeUiCmd(cmd: UiCmd): JsonObject = buildJsonObject {
+        when (cmd) {
+            is UiCmd.ShowConfirm -> {
+                put("ui", "show_confirm")
+                put("confirm_screen_id", cmd.confirmScreenId)
+                put("override_id", cmd.overrideId)
+                put("expires_at_mono_ms", cmd.expiresAtMonoMs)
+            }
+            is UiCmd.Dismiss -> {
+                put("ui", "dismiss")
+                put("target_id", cmd.targetId)
+                put("reason", cmd.reason.wireValue)
+            }
+            is UiCmd.SaveForLater -> {
+                put("ui", "save_for_later")
+                put("poi_id", cmd.poiId)
+                put("reason", cmd.reason.wireValue)
+            }
+        }
+    }
+
+    fun decodePlannerCmd(obj: JsonObject): PlannerCmd = when (val cmd = requireStrictString(obj, "cmd")) {
+        "start" -> {
+            requireKeysInRange(
+                obj,
+                required = setOf("cmd", "req_id", "priority", "distance_class", "route_key", "graph_version"),
+                allowed = setOf(
+                    "cmd",
+                    "req_id",
+                    "priority",
+                    "distance_class",
+                    "route_key",
+                    "graph_version",
+                    "candidate_id",
+                    "fix",
+                ),
+                typeName = "PlannerCmd.start",
+            )
+            PlannerCmd.Start(
+                reqId = requireStrictString(obj, "req_id"),
+                priority = SearchPriority.fromWire(requireStrictString(obj, "priority")),
+                distanceClass = DistanceClass.fromWire(requireStrictString(obj, "distance_class")),
+                routeKey = decodeRouteKeyStrict(requireObject(obj, "route_key")),
+                graphVersion = requireStrictString(obj, "graph_version"),
+                candidateId = if ("candidate_id" in obj) requireStrictString(obj, "candidate_id") else null,
+                fix = if ("fix" in obj) decodeFix(requireObject(obj, "fix")) else null,
+            )
+        }
+        "cancel" -> {
+            requireExactKeys(obj, setOf("cmd", "req_id"), "PlannerCmd.cancel")
+            PlannerCmd.Cancel(reqId = requireStrictString(obj, "req_id"))
+        }
+        "rank" -> {
+            requireExactKeys(obj, setOf("cmd", "plan_request_id", "facts_refs", "reason"), "PlannerCmd.rank")
+            PlannerCmd.Rank(
+                planRequestId = requireStrictString(obj, "plan_request_id"),
+                factsRefs = requireArray(obj, "facts_refs").mapIndexed { idx, el ->
+                    requireStrictStringElement(el, "facts_refs[$idx]")
+                },
+                reason = RankReason.fromWire(requireStrictString(obj, "reason")),
+            )
+        }
+        "commit" -> {
+            requireKeysInRange(
+                obj,
+                required = setOf("cmd", "req_id", "route_key"),
+                allowed = setOf("cmd", "req_id", "route_key", "undo_req_id"),
+                typeName = "PlannerCmd.commit",
+            )
+            PlannerCmd.Commit(
+                reqId = requireStrictString(obj, "req_id"),
+                routeKey = decodeRouteKeyStrict(requireObject(obj, "route_key")),
+                undoReqId = if ("undo_req_id" in obj) requireStrictString(obj, "undo_req_id") else null,
+            )
+        }
+        "cancel_commit" -> {
+            requireExactKeys(obj, setOf("cmd", "req_id"), "PlannerCmd.cancel_commit")
+            PlannerCmd.CancelCommit(reqId = requireStrictString(obj, "req_id"))
+        }
+        "evaluate_offer" -> {
+            requireExactKeys(obj, setOf("cmd", "req_id", "facts_ref", "base_facts_ref"), "PlannerCmd.evaluate_offer")
+            PlannerCmd.EvaluateOffer(
+                reqId = requireStrictString(obj, "req_id"),
+                factsRef = requireStrictString(obj, "facts_ref"),
+                baseFactsRef = requireStrictString(obj, "base_facts_ref"),
+            )
+        }
         else -> throw IllegalArgumentException("Unknown PlannerCmd tag: $cmd")
     }
 
-    private fun decodeLogEvent(obj: JsonObject): LogEvent = LogEvent(
-        atMonoMs = obj.requireLong("at_mono_ms"),
-        what = obj.requireString("what"),
-        reqId = obj["req_id"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull,
-        detail = obj["detail"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull,
-    )
+    fun encodePlannerCmd(cmd: PlannerCmd): JsonObject = buildJsonObject {
+        when (cmd) {
+            is PlannerCmd.Start -> {
+                put("cmd", "start")
+                put("req_id", cmd.reqId)
+                put("priority", cmd.priority.wireValue)
+                put("distance_class", cmd.distanceClass.wireValue)
+                put("route_key", encodeRouteKey(cmd.routeKey))
+                put("graph_version", cmd.graphVersion)
+                if (cmd.candidateId != null) put("candidate_id", cmd.candidateId)
+                if (cmd.fix != null) put("fix", encodeFix(cmd.fix))
+            }
+            is PlannerCmd.Cancel -> {
+                put("cmd", "cancel")
+                put("req_id", cmd.reqId)
+            }
+            is PlannerCmd.Rank -> {
+                put("cmd", "rank")
+                put("plan_request_id", cmd.planRequestId)
+                put("facts_refs", buildJsonArray { cmd.factsRefs.forEach { add(JsonPrimitive(it)) } })
+                put("reason", cmd.reason.wireValue)
+            }
+            is PlannerCmd.Commit -> {
+                put("cmd", "commit")
+                put("req_id", cmd.reqId)
+                put("route_key", encodeRouteKey(cmd.routeKey))
+                if (cmd.undoReqId != null) put("undo_req_id", cmd.undoReqId)
+            }
+            is PlannerCmd.CancelCommit -> {
+                put("cmd", "cancel_commit")
+                put("req_id", cmd.reqId)
+            }
+            is PlannerCmd.EvaluateOffer -> {
+                put("cmd", "evaluate_offer")
+                put("req_id", cmd.reqId)
+                put("facts_ref", cmd.factsRef)
+                put("base_facts_ref", cmd.baseFactsRef)
+            }
+        }
+    }
+
+    fun decodeLogEvent(obj: JsonObject): LogEvent {
+        requireKeysInRange(
+            obj,
+            required = setOf("at_mono_ms", "what"),
+            allowed = setOf("at_mono_ms", "what", "req_id", "detail"),
+            typeName = "LogEvent",
+        )
+        return LogEvent(
+            atMonoMs = requireStrictNonNegativeLong(obj, "at_mono_ms"),
+            what = requireStrictString(obj, "what"),
+            reqId = if ("req_id" in obj) requireStrictString(obj, "req_id") else null,
+            detail = if ("detail" in obj) requireStrictString(obj, "detail") else null,
+        )
+    }
+
+    fun encodeLogEvent(event: LogEvent): JsonObject = buildJsonObject {
+        put("at_mono_ms", event.atMonoMs)
+        put("what", event.what)
+        if (event.reqId != null) put("req_id", event.reqId)
+        if (event.detail != null) put("detail", event.detail)
+    }
 
     private fun requireExactKeys(obj: JsonObject, expected: Set<String>, typeName: String) {
-        val unexpected = obj.keys - expected
+        requireKeysInRange(obj, expected, expected, typeName)
+    }
+
+    internal fun requireKeysInRange(
+        obj: JsonObject,
+        required: Set<String>,
+        allowed: Set<String>,
+        typeName: String,
+    ) {
+        val unexpected = obj.keys - allowed
         if (unexpected.isNotEmpty()) {
             throw IllegalArgumentException("$typeName has unknown field(s): $unexpected")
         }
-        val missing = expected - obj.keys
+        val missing = required - obj.keys
         if (missing.isNotEmpty()) {
             throw IllegalArgumentException("$typeName missing required field(s): $missing")
         }
     }
 
-    private fun JsonObject.requireStrictString(key: String): String {
-        val prim = this[key]?.takeUnless { it is JsonNull }?.jsonPrimitive
-            ?: throw IllegalArgumentException("Missing string field '$key'")
+    internal fun requireStrictString(obj: JsonObject, key: String): String =
+        requireStrictStringElement(obj[key], key)
+
+    internal fun requireStrictStringElement(el: JsonElement?, key: String): String {
+        if (el == null || el is JsonNull) {
+            throw IllegalArgumentException("Missing string field '$key'")
+        }
+        val prim = el as? JsonPrimitive ?: throw IllegalArgumentException("Field '$key' must be a JSON string")
         require(prim.isString) { "Field '$key' must be a JSON string" }
         return prim.content
     }
 
-    private fun JsonObject.requireStrictInt(key: String): Int {
-        val el = this[key] ?: throw IllegalArgumentException("Missing integer field '$key'")
-        return requireStrictIntValue(el, key)
+    internal fun requireStrictBoolean(obj: JsonObject, key: String): Boolean {
+        val el = obj[key] ?: throw IllegalArgumentException("Missing boolean field '$key'")
+        if (el is JsonNull) throw IllegalArgumentException("Field '$key' must be a boolean, got null")
+        val prim = el as? JsonPrimitive ?: throw IllegalArgumentException("Field '$key' must be a JSON boolean")
+        require(!prim.isString) { "Field '$key' must be a JSON boolean, not string" }
+        return when (prim.content) {
+            "true" -> true
+            "false" -> false
+            else -> throw IllegalArgumentException("Field '$key' must be a JSON boolean: ${prim.content}")
+        }
     }
 
-    private fun requireStrictIntValue(el: JsonElement, key: String): Int {
+    internal fun requireStrictInt(obj: JsonObject, key: String): Int {
+        val el = obj[key] ?: throw IllegalArgumentException("Missing integer field '$key'")
+        return requireStrictIntElement(el, key)
+    }
+
+    internal fun requireStrictIntElement(el: JsonElement, key: String): Int {
         if (el is JsonNull) throw IllegalArgumentException("Field '$key' must be an integer, got null")
-        val prim = el.jsonPrimitive
+        val prim = el as? JsonPrimitive ?: throw IllegalArgumentException("Field '$key' must be a JSON integer")
         require(!prim.isString) { "Field '$key' must be a JSON integer, not string" }
         return prim.content.toIntOrNull()
             ?: throw IllegalArgumentException("Field '$key' must be an integer: ${prim.content}")
     }
 
+    internal fun requireStrictNonNegativeLong(obj: JsonObject, key: String): Long {
+        val el = obj[key] ?: throw IllegalArgumentException("Missing integer field '$key'")
+        return requireStrictNonNegativeLongElement(el, key)
+    }
+
+    internal fun requireStrictNonNegativeLongElement(el: JsonElement, key: String): Long {
+        if (el is JsonNull) throw IllegalArgumentException("Field '$key' must be an integer, got null")
+        val prim = el as? JsonPrimitive ?: throw IllegalArgumentException("Field '$key' must be a JSON integer")
+        require(!prim.isString) { "Field '$key' must be a JSON integer, not string" }
+        val v = prim.content.toLongOrNull()
+            ?: throw IllegalArgumentException("Field '$key' must be an integer: ${prim.content}")
+        require(v >= 0L) { "Field '$key' must be >= 0: $v" }
+        return v
+    }
+
+    internal fun requireStrictU32(obj: JsonObject, key: String): Long {
+        val el = obj[key] ?: throw IllegalArgumentException("Missing u32 field '$key'")
+        return requireStrictU32Element(el, key)
+    }
+
+    internal fun requireStrictU32Element(el: JsonElement, key: String): Long {
+        val v = requireStrictNonNegativeLongElement(el, key)
+        require(v <= RouteChunk.U32_MAX) { "Field '$key' exceeds u32 max (${RouteChunk.U32_MAX}): $v" }
+        return v
+    }
+
+    internal fun requireObject(obj: JsonObject, key: String): JsonObject {
+        val el = obj[key] ?: throw IllegalArgumentException("Missing object field '$key'")
+        return el as? JsonObject ?: throw IllegalArgumentException("Field '$key' must be a JSON object")
+    }
+
+    internal fun requireArray(obj: JsonObject, key: String): JsonArray {
+        val el = obj[key] ?: throw IllegalArgumentException("Missing array field '$key'")
+        return el as? JsonArray ?: throw IllegalArgumentException("Field '$key' must be a JSON array")
+    }
+
+    private fun JsonObject.requireStrictString(key: String): String = requireStrictString(this, key)
+
+    private fun JsonObject.requireStrictInt(key: String): Int = requireStrictInt(this, key)
+
+    private fun requireStrictIntValue(el: JsonElement, key: String): Int = requireStrictIntElement(el, key)
+
     private fun JsonObject.requireString(key: String): String =
         this[key]?.takeUnless { it is JsonNull }?.jsonPrimitive?.content
             ?: throw IllegalArgumentException("Missing string field '$key'")
 
-    private fun JsonObject.requireLong(key: String): Long =
-        this[key]?.takeUnless { it is JsonNull }?.jsonPrimitive?.long
-            ?: throw IllegalArgumentException("Missing long field '$key'")
-
-    private fun JsonObject.requireInt(key: String): Int =
-        this[key]?.takeUnless { it is JsonNull }?.jsonPrimitive?.int
-            ?: throw IllegalArgumentException("Missing int field '$key'")
-
-    private fun JsonObject.requireObject(key: String): JsonObject =
-        this[key]?.takeUnless { it is JsonNull }?.jsonObject
-            ?: throw IllegalArgumentException("Missing object field '$key'")
+    private fun JsonObject.requireObject(key: String): JsonObject = requireObject(this, key)
 }
