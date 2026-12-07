@@ -110,6 +110,25 @@ PassedRef   = { ref, maneuver_id: ManeuverId, passed_at_mono_ms: MonoMs, passed_
    - 隣接操作が **都市 120 m 以下（高速 200 m 以下）または最早 ETA 差 12 秒以下** で間に実停車地点がない場合、同じ `group_id` を付与（初期上限は先頭から最大 2 操作）。数値は暫定初期値（PoC で校正）、正本は [07 §1](07-parameters-and-poc-gates.md)。
    - **画面と音声**: 画面では **別の操作として 3 枠内の枠を消費させ（2 手目まで見える安心感を維持）**、1 つ先カード下段に `└ すぐ左 ↰` の連結バッジを添え、音声スケジューラも必要に応じて「約 200m 先を左折、そのすぐ先 80m を右折」と結合発話する。音声側は **`HorizonEntry.group_id` のみを参照** し、距離・秒数の閾値を独自に持たない（[05 §5](05-inference-tier-and-audio.md)）。終了間際は最大 3 枠、到着時は 1 枠。
 
+### 2.3 フラグ・根拠の時刻・回避の評価結果の一覧（暫定）
+- **`edges.flags`（`route_bundle`、ビット）**：`1` トンネル / `2` 高速（都市か高速かの判定、§2.2）/ `4` 有料 / `8` フェリー / `16` 生活道路（`highway=residential` / `unclassified`、幅不明の扱いは §2.2）。`32` 以上は予約で、使うときはここに足してから schema・パイプライン・C++ に足す。知らないビットが立っていたら `E_SCHEMA`。
+- **`Maneuver.advisory_flags`**（画面・音声の補足）：Phase 1 は空のままにし、値を足すときはここに列挙してから使う（今は `edges.flags` と §2.2 の分類で足りるため）。
+- **`Evidence.observed_at`**：`confirmed` の根拠が現地で確かめられた時刻。**UNIX 秒の整数**（UTC）で任意。単調時刻ではない（端末をまたいで持ち越すデータのため、[03 §5](03-routing-and-two-layer-control.md)「時刻の種類」）。
+- **回避の評価で提案を作らなかった理由**（`dc_avoid_offer_eval` の結果。§4.3、[03 §4.2](03-routing-and-two-layer-control.md)）：
+
+| 理由 | いつ |
+|---|---|
+| `no_pending_result` | 評価を待っている探索の結果がない（`req_id` が合わない） |
+| `not_tracking` | `status` が `tracking` でない |
+| `deadline_passed` | 締切（回避チップは分岐の 20 秒前、L3 は 30 秒）を過ぎた |
+| `graph_mismatch` | `alt_facts.graph_version` が今の経路と違う |
+| `not_legal_or_complete` | 代わりの経路が合法・完全でない |
+| `over_detour_cap` | 迂回上限を超える |
+| `target_not_avoided` | 対象の `(edge_in, edge_out)` を通っている（§4.3 の (a)） |
+| `target_edges_unknown` | 対象の `edge_in` / `edge_out` が分からず (a) を判定できない |
+| `not_fewer_hazards` | 対象と同じ種類の難所が減っていない（§4.3 の (b)） |
+| `insufficient_improvement` | L3 の経路変更で、改善が最小改善幅（30 秒相当）に届かない |
+
 ---
 
 ### 2.2 交差点の分類と `next_complex_window`
