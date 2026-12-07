@@ -96,7 +96,7 @@ PassedRef   = { ref, maneuver_id: ManeuverId, passed_at_mono_ms: MonoMs, passed_
 ```
 
 - **`refs`**: L3 命令コードの `jp=next` / `jp=last`（[03 §4.1](03-routing-and-two-layer-control.md)）が参照する対象表（ref_table）の正本。`frame_seq` と同じ版として発行し、他所で別の参照表を持たない。`JunctionRef` は次の難所（`jp=next`）で、締切 `deadline_mono_ms` を持つ。`PassedRef` は通過済みの直近難所（`jp=last`）で、通過時刻 `passed_at_mono_ms` と通過位置 `passed_along_cm` を持ち、`jp=last` の範囲判定（03 §4.1）に使う。
-- **`AvoidOffer.summary`**: 文面そのものは持たない。表示・発話の文面は `template_id` と数値から **Kotlin のテンプレートで生成** し、**画面と音声で同じ文面** を使う。SLM は関与しない。
+- **`AvoidOffer.summary`**: 文面そのものは持たない。表示・発話の文面は `template_id` と数値から **Kotlin のテンプレートで生成** し、**画面と音声で同じ文面** を使う。SLM は関与しない。`avoided`（`unprotected_right` / `narrow_m`）の算出方法は §4.3（暫定）。
 - **数値・列挙の JSON 表現**: `U64Str`（OSM / Valhalla 由来の ID・revision など Web に渡りうる `u64`）だけを **十進文字列** で受け渡し、`MonoMs`（単調時刻）やその他の数値は JSON の **整数（number）** とする。列挙値は JSON 上 **snake_case**（`tracking`・`across_oncoming` 等）。
 - **`AvoidOffer.offer_id`**: 回避チップを指す ID。`user_tap.target_id` は回避チップならこの `offer_id`、それ以外は `override_id` / `confirm_screen_id` を指す（[ADR-0008](../adr/0008-dc-tick-single-event-entry.md)）。
 - **`dc_tick` との関係**: `ManeuverHorizon` は `dc_tick` の `TickOutput.horizon?` として返る。`horizon` は **`frame_seq` が変わったときだけ** 返し、変化がなければ省略できる。`TickOutput` はほかに `voice_cmds` / `ui_cmds` / `planner_cmds` / `next_wake_mono_ms` / `log` を持つ。`next_wake_mono_ms` は **新しい入力がなくても出力が変わり得る最も早い単調時刻**（探索の監視期限を含む）で、Kotlin はそれまでに `dc_tick` を呼ぶ（早めに呼ぶのは可）。待つものがなければ **null** で、その場合は Fix が届くたびの tick だけでよい。型定義の全文は [ADR-0008](../adr/0008-dc-tick-single-event-entry.md) を正本とする。
@@ -190,9 +190,9 @@ Rust は IO・スレッド・時計を持たない（[ADR-0008](../adr/0008-dc-t
   - `planner_cmds`: `start` は探索スレッドに渡す（同時に 1 本。Rust がそう出すので、Kotlin 側では並べ替えない）。`cancel` は割り込みフラグを立てる。戻ったら必ず `search_finished` を 1 回、受信箱に入れる。`commit` は保持している経路本体で `dc_route_commit`（成功したら、返された `route_key`（Rust が付けた版）で手元のキーを置き換える。`E_STALE` なら保持している本体を捨てる）、`cancel_commit` は保持している本体を捨てる、`rank` は `dc_rank`、`evaluate_offer` は `dc_avoid_offer_eval` を、それぞれ actor 上で呼ぶ。
 - **Kotlin が持つもの**: `req_id` ごとの経路本体と `CandidateFacts`。捨てるのは、その探索の結果が使われなかったと分かったとき（`discarded_late` / `discarded_after_stuck` などのログ、計画の終了、`commit` の完了）。「戻して」用の直前の経路本体は 5 秒間だけ持つ（[03 §3.1](03-routing-and-two-layer-control.md)）。
 - **エラーの扱い**: `E_STALE` / `E_SCHEMA` / `E_FORBIDDEN_WHILE_DRIVING` はログに残し、画面と音声は Rust の出力に従う（Kotlin が独自に経路を変えない）。**`E_PANIC`** を返したセッションはその後使わない。Kotlin はすべての音声を止めてから作り直す：
-  - `dc_session_new` に任意の `resume{route_bundle, route_key}` を渡し、走行中の経路を **渡された版のまま** 読み込む（版を上げると画面の操作 ID が変わるため。`resume` は版を付け直さない唯一の入口）。`route_bundle` は、C++ から受け取ったままの本体（`route_revision: "0"`）でも、Rust が版を付けたあとの本体（`route_revision` が `resume.route_key` と同じ）でも受け付ける。作り直したあとの通常の `dc_route_commit` は、引き継いだ版 + 1 を付ける。位置合わせは `uncertain` から始める。
+  - `dc_session_new` に任意の `resume{route_bundle, route_key, accepted_avoid_transitions?}` を渡し、走行中の経路を **渡された版のまま** 読み込む（版を上げると画面の操作 ID が変わるため。`resume` は版を付け直さない唯一の入口）。`route_bundle` は、C++ から受け取ったままの本体（`route_revision: "0"`）でも、Rust が版を付けたあとの本体（`route_revision` が `resume.route_key` と同じ）でも受け付ける。出発前の比較で利用者が承知した地点の一覧（`accepted_avoid_transitions`、§4.3）は `E_PANIC` からの `resume` で Rust は引き継がず、Kotlin が `resume` の入力で渡し直す（暫定）。作り直したあとの通常の `dc_route_commit` は、引き継いだ版 + 1 を付ける。位置合わせは `uncertain` から始める。
   - 作り直した直後に、同意（`history_consent`）・通話・音声フォーカス・熱の **今の状態** をイベントとして一度送り直す。
-  - 引き継がないもの：P3 で話した記録、回避チップを試した交差点、保留中の結果。同じ POI をもう一度話すことがあり得るが PoC では許し、件数を Gate 7 で記録する。
+  - 引き継がないもの：P3 で話した記録、回避チップを試した交差点、保留中の結果（`accepted_avoid_transitions` も Rust 側は引き継がないため、上のとおり Kotlin が `resume` で渡し直す）。同じ POI をもう一度話すことがあり得るが PoC では許し、件数を Gate 7 で記録する。
   - 「続けて」の数え直しは、作り直したあとの **通常の `dc_tick` が 1 回成功した時点**（暫定）。
   - Kotlin 側の **停車の判定は、速度 0.5 m/s 未満**（暫定）。「Google Maps で開く」を出す時機などに使う、Kotlin だけの判定で、Rust の「走り出した」（8 km/h 以上が 3 秒、[07 §1](07-parameters-and-poc-gates.md)）やソフトモードの解除条件（[01 §4](01-product-and-ux.md)）とは別のもの。
   - 2 回続けて `E_PANIC` になったら作り直しをやめ、停車したときに「Google Maps で開く」を出す（[07 §2.6](07-parameters-and-poc-gates.md) の Gate 0 と同じ退路）。
@@ -267,9 +267,14 @@ Rust は IO・スレッド・時計を持たない（[ADR-0008](../adr/0008-dc-t
   2. **代わりの経路が本当に良くなっているかの確認**（`dc_avoid_offer_eval` の中で行う。満たさなければ提案を作らない）：
      - (a) 対象の難所を通らない（**既知の制限**：判定は `CandidateFacts.junctions` に載っている edge の組だけで行う。`CandidateFacts` は edge 列そのものを持たないため、`junctions` に載らない組を通る場合は見落とし得る。PoC ではこのままとし、Gate 7 で見落としが出るか確かめる）：対象の操作の「入る edge と出る edge の組」（`CandidateFacts.junctions` の `edge_in` / `edge_out`）が、代わりの経路の edge 列に含まれない。
      - (b) 別の難所を増やしていない：**同じ物差しで比べるため、元の経路側の数字も C++ が作る `CandidateFacts`（`base_facts`）を使う**（Rust が `Maneuver` を自分で数えた値と C++ の値を混ぜない）。`base_facts` は回避チップの探索と同時に、元の経路の **探索開始時の位置から目的地まで** の区間について作る（代わりの経路と始点・終点をそろえる。新しい探索は要らず、今の経路の edge 列の属性を集めるだけ）。`base_facts` が届かなければ (b) を確かめられないので提案を作らない。その区間で比べ、**対象の難所の種類で良くなっていて、もう一方は悪くなっていない** こと：対象が右折系（`right_unprotected` / 信号や保護が確かめられない右折）なら、回避チップ対象の右折の件数が **元より少なく**、`narrow_m` が **元以下**。対象が `narrow` なら、`narrow_m` が **元より短く**、回避チップ対象の件数が **元以下**。対象が **右折でもあり狭路でもある** 操作なら、右折の件数も `narrow_m` も元以下で、**どちらか一方は元より良い** こと（暫定）。（対象と関係のない種類だけが良くなった提案は、利用者が避けたかった難所の代わりに同じ種類の難所を通る可能性があるため出さない）
-  3. 増加時間が迂回上限（[03 §3.2](03-routing-and-two-layer-control.md) の式。走行中は `base_eta` = **残り ETA**）以内かつ **締切より手前** なら、対象カードに `[回避 +2分]` を提示し、到達約 60 秒前に 1 回だけ音声予告。
+     - **`AvoidOffer.summary.avoided` の値（暫定）**：
+       - `avoided.narrow_m` は `base_facts` と `alt_facts` の `narrow_m` の合計（`confirmed` と `inferred`）の差とし、0 未満にしない（暫定）。
+       - `avoided.unprotected_right` は 0/1 ではなく、`base_facts` から `alt_facts` を引いた減った件数とし、0 未満にしない（暫定）。
+  3. 増加時間が迂回上限（[03 §3.2](03-routing-and-two-layer-control.md) の式。走行中は `base_eta` = **残り ETA**）以内かつ **締切より手前** なら、対象カードに `[回避 +2分]` を提示し、到達約 60 秒前に 1 回だけ音声予告。回避チップの遠回り上限は、`dc_avoid_offer_eval` のリクエストの任意フィールド `max_detour_ratio_permille`（`1000..=1350` または `null`、省略と `null` は方針値 `1350`、範囲外は `E_SCHEMA`）で、呼ぶたびに渡す（暫定）。
   4. 1 タップ（76 dp 以上、`user_tap{target_id: offer_id, action: avoid}`）または音声「回避」でクロスフェード切替（5 秒以内の「戻して」で取消可。L3 命令コードでは `CXL`、[03 §4.1](03-routing-and-two-layer-control.md)）。締切経過後は即座に消す。音声「回避」で確定するのは **Rust 辞書照合で一致した `dict_norm`** の場合のみで、確定入口はこれと `user_tap` の 2 つだけ（SLM の出力では確定しない。[ADR-0007](../adr/0007-l3-one-line-command-and-confirm-separation.md)）。
   5. 出発前比較でユーザーが承知して選んだ箇所への回避提案は出さず（バッジのみ表示）、音声予告は **1 走行最大 5 回** に制限。
+     - **承知した地点の受け渡し（暫定）**：出発前の比較で利用者が承知した地点は、`dc_route_commit` の任意フィールド `accepted_avoid_transitions: [{edge_in, edge_out}]` で渡す（暫定）。
+     - **有効期間と引き継ぎ（暫定）**：この一覧は同じトリップの間（`trip_id` と `graph_version` が同じ間）有効で、逸脱再探索や「戻して」（undo）のあとも残る。`accepted_avoid_transitions` がある `dc_route_commit` では一覧を置き換え、無い `dc_route_commit` では前の値を残す。`E_PANIC` からの `resume`（§3.2）では Rust は引き継がず、Kotlin が `resume` の入力で渡し直す（暫定）。
   - 走っている回避チップの探索は、経路が変わったとき（`dc_route_commit` の成功）、経路から外れたとき（`off_route` / `rerouting`）、**目的地に着いたとき（`finished`）** に `cancel` する。探索枠は `search_finished` まで占有し、後から戻った結果は `discarded_late` として提案を作らない。`uncertain` のあいだは取り消さず、提案を隠すだけ。
   6. 表示・締切・取消の判定はすべて `dc_tick`（[ADR-0008](../adr/0008-dc-tick-single-event-entry.md)）で行う。
   7. **停止遅延（探索 cancel から実停止まで）を実測するまでは、走行中の回避チップ先読みは無効（既定）** として PoC を進める。
