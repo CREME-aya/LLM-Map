@@ -14,6 +14,10 @@
 //!    is **not** committed: it waits for `dc_avoid_offer_eval`, which checks the deadline,
 //!    the candidate and the detour cap (`DetourPolicy`, the function `dc_rank` uses too)
 //!    and builds the `AvoidOffer`; the horizon carries it on that maneuver's `HorizonEntry`.
+//!    While `Offered` and `tracking`, a P2 `avoid_chip` voice preannouncement fires once at
+//!    about 60 s before the branch (`eta_range.earliest <= voice_lead_ms`, before the 20 s
+//!    deadline, max 5 per trip in `SessionConfig`, 04 §4.3 / 05 §5.1); expiry, dismissal,
+//!    route change, or P1 stops it.
 //! 4. Consent: `user_tap{target_id: offer_id, action: avoid}` before the deadline, with
 //!    the offer's `route_key` still the current one, while `tracking` → `planner_cmds:
 //!    commit{req_id, route_key}` (req_id = the avoid search, route_key = the route when
@@ -41,9 +45,8 @@
 //! Consent also by the dictionary "はい" (`asr_result{text_class: dict, dict_norm}` in
 //! [`DICT_YES`], only while an offer is on screen; same checks as the tap).
 //!
-//! TODO(04 §4.3): not built yet — the dictionary word "回避" (values not specified), the
-//! voice preannouncement about 60 s before
-//! (max 5 per trip; no voice scheduler yet), skipping spots accepted in the pre-departure
+//! TODO(04 §4.3): not built yet — the dictionary word "回避" (values not specified),
+//! skipping spots accepted in the pre-departure
 //! comparison (item 4; that state is not passed to Rust), `avoided.narrow_m` (the bundle has no narrow length: 0 for now),
 //! `profile_weights.max_detour_ratio` (03 §5).
 //! (a) only sees `alt_facts.junctions`: a pair the alternative passes but C++ does not list
@@ -113,7 +116,7 @@ impl DetourPolicy {
     }
 }
 
-/// Avoid-chip parameters (04 §4.3, 07 §1; provisional).
+/// Avoid-chip parameters (04 §4.3, 05 §5.1, 07 §1; provisional).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AvoidConfig {
     /// Look-ahead while driving (04 §4.3 item 6: off until the stop latency is measured).
@@ -126,6 +129,10 @@ pub struct AvoidConfig {
     pub trigger_eta_ms: u64,
     /// "戻して" window after consent (5 s; 04 §4.3 item 3, 03 §3.1).
     pub undo_window_ms: u64,
+    /// "到達約 60 秒前" P2 `avoid_chip` preannouncement lead time (60 s), from `earliest`.
+    pub voice_lead_ms: u64,
+    /// Maximum number of P2 `avoid_chip` preannouncements per trip (5; 04 §4.3, 07 §1).
+    pub voice_max_per_trip: u32,
 }
 
 impl Default for AvoidConfig {
@@ -136,6 +143,8 @@ impl Default for AvoidConfig {
             deadline_before_ms: 20_000,
             trigger_eta_ms: 120_000,
             undo_window_ms: 5_000,
+            voice_lead_ms: 60_000,
+            voice_max_per_trip: 5,
         }
     }
 }
@@ -272,14 +281,17 @@ pub fn undo_req_id(avoid_req_id: &str) -> String {
     format!("undo-{avoid_req_id}")
 }
 
-/// Provisional template id of the short phrase spoken when "戻して" is refused
-/// (`NO_EFFECT` / `NO_PENDING_TARGET`; 03 §3.1). TODO(04 §2 / 05 §5): not named in docs.
-pub const UNDO_UNAVAILABLE_TEMPLATE_ID: &str = "undo_unavailable";
+/// Canonical P2 template id spoken when "戻して" is refused (`NO_EFFECT` /
+/// `NO_PENDING_TARGET`; 03 §3.1, 05 §5.1).
+pub const UNDO_UNAVAILABLE_TEMPLATE_ID: &str = crate::voice::TEMPLATE_UNDO_UNAVAILABLE;
 
-/// Provisional template id spoken when an L3 override finds no qualifying route or the
+/// Canonical P2 template id spoken when an L3 override finds no qualifying route or the
 /// vehicle already passed the divergence point at commit time ("この時間内では回避できる経路が
-/// ありません", 03 §4.2). TODO(04 §2 / 05 §5): not named in docs.
-pub const OVERRIDE_NO_ROUTE_TEMPLATE_ID: &str = "override_no_route";
+/// ありません", 03 §4.2, 05 §5.1).
+pub const OVERRIDE_NO_ROUTE_TEMPLATE_ID: &str = crate::voice::TEMPLATE_OVERRIDE_NO_ROUTE;
+
+/// Canonical P2 template id spoken alongside L3 `show_confirm` (03 §4.2, 05 §5.1).
+pub const OVERRIDE_CONFIRM_TEMPLATE_ID: &str = crate::voice::TEMPLATE_OVERRIDE_CONFIRM;
 
 /// Divergence point of `avoid` from `original` (03 §3.1 steps 1–3), returning
 /// `(along_cm_on_original, along_cm_on_avoid)`.
@@ -357,6 +369,10 @@ pub enum AvoidState {
         req_id: String,
         target: AvoidTarget,
         offer: AvoidOffer,
+        /// True once P2 `avoid_chip` preannouncement has been emitted for this offer.
+        voice_spoken: bool,
+        /// Utterance token of the P2 `avoid_chip` speech (used to `Stop` on dismiss/expiry).
+        voice_token: Option<String>,
     },
 }
 
@@ -423,8 +439,8 @@ pub fn is_dict_cxl(dict_norm: &str) -> bool {
     DICT_CXL.contains(&dict_norm.trim())
 }
 
-/// Provisional template id of the chip text (Kotlin renders it; TODO(04 §2): not named).
-pub const AVOID_TEMPLATE_ID: &str = "avoid_chip";
+/// Canonical template id for the avoid-chip UI summary and P2 voice preannouncement (05 §5.1).
+pub const AVOID_TEMPLATE_ID: &str = crate::voice::TEMPLATE_AVOID_CHIP;
 
 /// Number of avoid-chip targets among the right turns of a `CandidateFacts` (04 §2.2 /
 /// §4.3: `right_unprotected`, `right_signal_unknown_protection`, `right_signal_unknown`;
