@@ -131,6 +131,9 @@ PassedRef   = { ref, maneuver_id: ManeuverId, passed_at_mono_ms: MonoMs, passed_
 
 ---
 
+5. **経由地（leg の途中の停車地）の印（暫定）**：経由地は leg の境目。最後の leg 以外の leg の最後の操作は `arrow: "arrive"` に `via: true` を付けて表す（目的地は `via` なし）。連続分岐のまとめ（`group_id`）は leg をまたがない。音声は経由地でも `arrive`（[05 §5.1](05-inference-tier-and-audio.md)）を使い、`params.stop` に `via` か `destination`（列挙の文字列）を入れる。
+6. **ロータリーの出口番号（暫定）**：`arrow` は `roundabout` のまま、番号は別の任意フィールド `roundabout_exit_number`（1 以上の整数）で持つ。C++ が Valhalla の出口の数え方から入れ、分からないときは入れない（番号を補完しない、上の 3）。音声は `params.exit_number`（任意）で、無いときは番号を言わない。
+
 ### 2.2 交差点の分類と `next_complex_window`
 - **分類は新しい列挙を作らず、`Maneuver` の根拠（`crossing` / `approach_signal` / `right_turn_protection` / 幅の `Evidence`）から Rust の関数で求める**（同じ事実を 2 か所に持たない）。分類名は `CandidateFacts.counts` に合わせる：`right_unprotected` / `right_signal_unknown_protection` / `right_signal_unknown` / `right_protected` / `right_entry` / `merge` / `narrow`。
 - **使う入力**: 根拠のフィールドに加えて `arrow` も使う（合流と目的地への進入は根拠だけでは判定できないため。`arrow` も C++ が正規化した `Maneuver` の一部なので、正本は 1 つのまま）。`right_entry` は「目的地に着く操作のうち対向横断のあるもの」。対向横断が分からない右の矢印は「横切る」と扱う。
@@ -142,6 +145,7 @@ PassedRef   = { ref, maneuver_id: ManeuverId, passed_at_mono_ms: MonoMs, passed_
 - **`next_complex_window`**：`start = 最初の操作の eta_range.earliest − 準備時刻`、`end = 最後の操作の eta_range.latest + 5 s`（5 s は暫定）。準備時刻は §4.1 の「準備」強調時刻（一般道 30 s / 高速 60 s）をそのまま使い、新しい値を作らない。高速かどうかは、その操作に入る直前の edge の `flags` の高速ビットで決める。早めの見込み（`earliest`）と遅めの見込み（`latest`）で安全側に倒す。回避チップの締切（分岐の 20 s 前）とは別の値。
 - **`eta_range_ms` の計算（暫定）**: `typical` は現在位置からその操作までの残り時間（`edges.cum_time_ms` の差）。`earliest = typical × 0.85`、`latest = typical × 1.25`（係数は整数の千分率で計算し、設定で変えられる。**0.85 / 1.25 は根拠のない仮の値**。Gate 7 の実走 GPX で、実際の通過が `earliest` より早かった割合とずれの最大値を記録して校正する）。係数は経路の始点からの累積時間ではなく **残り時間** に掛ける。
   - 使い分け：締切と窓の判定（回避チップの締切・開始条件、`next_complex_window` の開始）は `earliest`、窓の終わりは `latest`。`next_p1_deadline_monotonic_ms` は **当面 `typical`**（暫定。早く着く側に外れると P1 の「まもなく」（`earliest` で判定、[05 §5.1](05-inference-tier-and-audio.md)）がこの締切より先に始まり、P3 が途中で止まる回数が増える。止めるのは P1 の割り込みで安全は保たれるので、Gate 7 で P3 の割り込みの多さを見てから `earliest` に変えるか決める）。画面の強調時刻（§4.1 の 30 s / 8 s・60 s / 20 s）と距離表示は `typical` のまま。
+- **別のグループがすぐ続くとき（暫定）**：ある窓の終わりから次の窓の始まりまでの間が **15 秒未満** なら、2 つの窓を 1 つにまとめて `next_complex_window` とする（間が P3 の要約（4〜7 秒）＋ TTS 準備＋安全余裕 5 秒に満たず、話せる隙間にならないため）。まとめるのは同じ leg の中だけ。
 - P3（歴史解説）を始めてよいかは [05 §6.2](05-inference-tier-and-audio.md) の `利用可能時間` の式だけで判定する（条件を 2 か所に書かない）。
 
 ## 3. 現在地整合・再探索・版切替の原子性
