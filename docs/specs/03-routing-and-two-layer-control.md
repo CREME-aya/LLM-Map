@@ -154,7 +154,7 @@ engine_stuck ──search_finished{req_id}──▶ Idle
   - **L1/L2/L3 共通** の式。`dc_rank`（候補採点）と `dc_avoid_offer_eval`（回避チップ評価）は **同じ関数** を使う。
   - `dt=T` は §4.1 の L3 命令で迂回を厳しくした場合（`tight_factor` を乗じる）。
   - **走行中の回避チップ** では `base_eta` = 現行経路の **残り ETA**。
-  - ユーザー値 `profile_weights.max_detour_ratio_permille`（§5、千分率）は既定 NULL（= 方針値）。設定時は **厳しくする方向にのみ有効** で、1.35 で頭打ち（DDL の CHECK で 1000〜1350）。採否式では増加秒数に換算して使う。
+  - ユーザー値 `profile_weights.max_detour_ratio_permille`（§5、千分率）は既定 NULL（= 方針値）。設定時は **厳しくする方向にのみ有効** で、1.35 で頭打ち（DDL の CHECK で 1000〜1350）。採否式では増加秒数に換算して使う。回避チップの遠回り上限は、`dc_avoid_offer_eval` のリクエストの任意フィールド `max_detour_ratio_permille`（`1000..=1350` または `null`、省略と `null` は方針値 `1350`、範囲外は `E_SCHEMA`）で、呼ぶたびに渡す（暫定。[04 §4.3](04-maneuver-horizon-and-hmi.md)）。
 - **表示の 3 軸（固定）**:
   1. **所要時間差**: 基準経路との差分（快適性ペナルティは比較順位のスコア計算のみに使い、ETA 表示自体は改変しない）。
   2. **対向横断右折数**: 「信号なし確認」「信号あり・保護未確認」「信号未確認」を分けてカウント（＋右折入口件数）。
@@ -349,7 +349,8 @@ CREATE TABLE profile_weights (
   max_detour_ratio_permille INTEGER DEFAULT NULL   -- NULL = 方針値（03 §3.2 / 07 §1 DetourPolicy）。
     CHECK (max_detour_ratio_permille IS NULL OR max_detour_ratio_permille BETWEEN 1000 AND 1350),
                                           -- ユーザーが迂回を厳しくするための値（1.35 で頭打ち）。
-                                          -- §3.2 の採否式では増加秒数に換算して使う
+                                          -- §3.2 の採否式では増加秒数に換算して使う。
+                                          -- 回避チップでは dc_avoid_offer_eval の任意フィールド max_detour_ratio_permille で呼ぶたびに渡す（暫定、04 §4.3）
   source TEXT NOT NULL
     CHECK (source IN ('explicit_ui', 'review_approved', 'imported_preset')),
   proposal_id INTEGER REFERENCES profile_proposals(id),
