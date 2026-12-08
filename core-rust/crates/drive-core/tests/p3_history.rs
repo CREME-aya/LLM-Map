@@ -177,6 +177,7 @@ fn session_with(cfg: SessionConfig, bundle: &RouteBundle) -> (Session, RouteKey)
             req_id: "plan-1".into(),
             expected_route_key: None,
             bundle: bundle.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap();
     (s, res.route_key)
@@ -790,6 +791,7 @@ fn route_change_preserves_consent_spoken_pois_and_interval() {
         req_id: "reroute-1".into(),
         expected_route_key: Some(rk1),
         bundle: b2,
+        accepted_avoid_transitions: None,
     })
     .unwrap();
 
@@ -1141,6 +1143,7 @@ fn history_poi_structural_validation_returns_e_schema() {
                 req_id: "p1".into(),
                 expected_route_key: None,
                 bundle: b,
+                accepted_avoid_transitions: None,
             })
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Schema, "{label}: {err:?}");
@@ -1340,6 +1343,7 @@ fn session_with_active_avoid_offer(
         now_mono_ms: 10_600,
         alt_facts: avoid_facts("alt", 460_000, 0, &rk.graph_version),
         base_facts: avoid_facts("base", 450_000, 1, &rk.graph_version),
+        max_detour_ratio_permille: None,
     });
     let offer_id = match eval {
         AvoidOfferEvalResult::Offered { avoid_offer } => avoid_offer.offer_id,

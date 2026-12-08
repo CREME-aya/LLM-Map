@@ -33,11 +33,13 @@ typedef struct dc_session dc_session;
 /* 1  */ uint32_t dc_abi_version(void);                 /* upper 16 bit = ABI, lower 16 bit = schema */
 /* 2  */ void     dc_buf_free(dc_out buf);              /* {NULL,0} is a no-op */
 /* 3  */ dc_out   dc_session_new(dc_in config_json, dc_session** out_session); /* on failure *out = NULL.
-          * Optional config field `resume: {route_bundle, route_key}` (04 §3.2, E_PANIC recovery):
-          * loads `route_bundle` directly under `route_key` without incrementing `route_revision`
-          * (the only entry that preserves route_revision and skips req_id matching); alignment
-          * starts in `uncertain`; P3 spoken history / avoid_tried / held results / plan are not
-          * carried over. Invalid resume payload -> E_SCHEMA and *out = NULL. */
+          * Optional config field `resume: {route_bundle, route_key, accepted_avoid_transitions?}`
+          * (04 §3.2 / §4.3 item 5, E_PANIC recovery): loads `route_bundle` directly under
+          * `route_key` without incrementing `route_revision` (the only entry that preserves
+          * route_revision and skips req_id matching); alignment starts in `uncertain`; P3 spoken
+          * history / avoid_tried / held results / plan are not carried over. Optional
+          * `accepted_avoid_transitions` (`[{edge_in, edge_out}]`, provisional) lets Kotlin
+          * re-supply pre-departure accepted transitions. Invalid resume payload -> E_SCHEMA and *out = NULL. */
 /* 4  */ void     dc_session_free(dc_session* s);       /* NULL is safe. Double free is undefined.
                                                          * Called on explicit actor close, never from a GC finalizer. */
 
@@ -99,8 +101,14 @@ typedef struct dc_session dc_session;
           * out: {score, threshold, show_card, suppressed_by_reroute, breakdown}
           *      Integer-only; threshold default 3 (provisional); is_driving_reroute=true -> show_card=false. */
 /* 9  */ dc_out   dc_route_commit(dc_session* s, dc_in route_bundle_json);     /* route body only here */
-         /* in : {req_id: string, expected_route_key: RouteKey|null, bundle: RouteBundle}
-          *      (schema/route-bundle.schema.json; 02 §2.1 #9)
+         /* in : {req_id: string, expected_route_key: RouteKey|null, bundle: RouteBundle,
+          *       accepted_avoid_transitions?: [{edge_in: U64Str, edge_out: U64Str}]}
+          *      (schema/route-bundle.schema.json; 02 §2.1 #9, 04 §4.3 item 5 provisional)
+          *      Optional accepted_avoid_transitions: when present (array, null -> E_SCHEMA),
+          *      replaces the trip's pre-departure accepted transitions excluded from avoid-chip
+          *      offers (badges stay shown); when omitted, preserves the previous set while
+          *      trip_id and graph_version match (persists across reroute/undo; reset on different
+          *      trip_id or graph_version).
           *      req_id is required (null or omitted -> E_SCHEMA). Accepted only when it names
           *      either (1) an unsettled commit{req_id, route_key} Rust issued with route_key =
           *      expected_route_key (undo-<req_id> for an undo; loading any route settles them
@@ -193,10 +201,15 @@ typedef struct dc_session dc_session;
           *   next_wake_mono_ms: earliest time the output may change without new input (includes the
           *   search watchdog deadline). Kotlin calls dc_tick by then; null = tick on each Fix only. */
 /* 11 */ dc_out   dc_avoid_offer_eval(dc_session* s, dc_in req_json);
-          /* {req_id, now_mono_ms, alt_facts: CandidateFacts, base_facts: CandidateFacts}
+          /* {req_id, now_mono_ms, alt_facts: CandidateFacts, base_facts: CandidateFacts,
+          *   max_detour_ratio_permille?: 1000..=1350|null}
           *   Call for planner_cmds evaluate_offer{req_id, facts_ref, base_facts_ref}: alt_facts
-          *   behind facts_ref, base_facts behind base_facts_ref (docs 2a8a727, 03 §4.2). Another req_id
-          *   than the waiting avoid/override search -> declined{no_pending_result}.
+          *   behind facts_ref, base_facts behind base_facts_ref (docs 2a8a727, 03 §3.2 / §4.2 / §5).
+          *   Optional max_detour_ratio_permille (provisional, L2 profile_weights): tightens the
+          *   avoid-chip detour cap (null/omitted = policy default 1350; out-of-range -> E_SCHEMA).
+          *   summary.avoided.{unprotected_right, narrow_m} report base_facts - alt_facts reductions
+          *   (floored at 0, saturated to u8::MAX / u32::MAX; narrow_m = confirmed + inferred, m).
+          *   Another req_id than the waiting avoid/override search -> declined{no_pending_result}.
           * → {result: "offered", avoid_offer: AvoidOffer} (avoid_chip: shown on HorizonEntry from next
           *   dc_tick; dismiss{expired} at deadline)
           * | {result: "override_offered", confirm_screen_id, override_id, alt_route_id, delta_eta_ms,

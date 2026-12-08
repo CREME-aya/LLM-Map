@@ -46,11 +46,26 @@
 //! general `YES` phrases ([`DICT_YES`]) confirm whichever single offer is pending, while
 //! [`DICT_AVOID_YES`] ("回避" / "回避して") confirm an active `AvoidOffer` only.
 //!
-//! TODO(04 §4.3): not built yet — skipping spots accepted in the pre-departure
-//! comparison (item 5; that state is not passed to Rust), `avoided.narrow_m` (the bundle has no narrow length: 0 for now),
-//! `profile_weights.max_detour_ratio` (03 §5).
-//! (a) only sees `alt_facts.junctions`: a pair the alternative passes but C++ does not list
-//! there is not caught (docs say "the alternative's edge sequence"; `CandidateFacts` has none).
+//! Pre-departure accepted spots (04 §4.3 item 5, provisional): directed `(edge_in, edge_out)`
+//! transitions passed via `dc_route_commit.accepted_avoid_transitions` (and re-supplied via
+//! `SessionConfig.resume.accepted_avoid_transitions` on `E_PANIC` recovery) are skipped as
+//! avoid-chip targets while their badges remain on `ManeuverHorizon`. They persist across
+//! reroute and undo while `trip_id` and `graph_version` stay the same, are replaced when a
+//! `dc_route_commit` carries `accepted_avoid_transitions`, and reset on a different trip or
+//! `graph_version`.
+//!
+//! `AvoidOffer.summary.avoided` (04 §2 / §4.3, provisional): computed in `dc_avoid_offer_eval`
+//! from the reduction between `base_facts` and `alt_facts` (`avoided_delta`), floored at 0
+//! and saturated to `u8::MAX` (`unprotected_right`) / `u32::MAX` (`narrow_m`, confirmed +
+//! inferred), without zeroing the non-target axis.
+//!
+//! User detour cap `profile_weights.max_detour_ratio_permille` (03 §3.2 / §5, 07 §1,
+//! provisional): passed optionally on `dc_avoid_offer_eval` (`1000..=1350 | null`; `E_SCHEMA`
+//! out of range; `null`/omitted uses the policy default 1350; tightening only).
+//!
+//! Known PoC limitation (04 §4.3 item 2 (a)): (a) only sees `alt_facts.junctions`: a pair the
+//! alternative passes but C++ does not list there is not caught (`CandidateFacts` carries no
+//! edge sequence).
 #![deny(clippy::float_arithmetic, clippy::cast_precision_loss)]
 
 use crate::junction::{classify, JunctionClass};
@@ -113,6 +128,24 @@ impl DetourPolicy {
     /// always is). Shared by `dc_rank` and `dc_avoid_offer_eval` (03 §3.2).
     pub fn within(&self, base_eta_ms: u64, cand_eta_ms: u64, tight: bool) -> bool {
         cand_eta_ms.saturating_sub(base_eta_ms) <= self.cap_ms(base_eta_ms, tight)
+    }
+
+    /// Returns a copy tightened by optional L2 `profile_weights.max_detour_ratio_permille`
+    /// (`1000..=1350`; 03 §3.2 / §5, 07 §1). `None` keeps the policy default unchanged;
+    /// values only tighten `ratio_cap_permille` and are clamped to `1000..=1350`.
+    pub fn with_user_max_ratio_permille(self, user_max_ratio_permille: Option<u64>) -> Self {
+        let mut ratio_cap = self.ratio_cap_permille;
+        if let Some(user_ratio) = user_max_ratio_permille {
+            let clamped = user_ratio.clamp(
+                contracts::rank::MAX_DETOUR_RATIO_PERMILLE_MIN,
+                contracts::rank::MAX_DETOUR_RATIO_PERMILLE_MAX,
+            );
+            ratio_cap = ratio_cap.min(clamped);
+        }
+        Self {
+            ratio_cap_permille: ratio_cap,
+            ..self
+        }
     }
 }
 
@@ -200,7 +233,6 @@ pub struct AvoidTarget {
     pub deadline_mono_ms: u64,
     /// Remaining ETA on the current route when the search started (`base_eta`, 03 §3.2).
     pub base_eta_ms: u64,
-    pub avoided: Avoided,
     /// Category of the target maneuver for 04 §4.3 (b).
     pub kind: AvoidTargetKind,
     /// Matched position on the current route when the search started (`along_route_cm`):
@@ -394,20 +426,19 @@ impl AvoidState {
     }
 }
 
-/// `summary.avoided` for a target: 1 right turn when it is one of the right-turn classes.
-/// `narrow_m` is 0 (TODO, see module docs).
-pub fn avoided(m: &Maneuver) -> Avoided {
-    let right = classify(m).iter().any(|c| {
-        matches!(
-            c,
-            JunctionClass::RightUnprotected
-                | JunctionClass::RightSignalUnknownProtection
-                | JunctionClass::RightSignalUnknown
-        )
-    });
+/// `summary.avoided` computed from `base_facts` and `alt_facts` (04 §2 / §4.3, provisional):
+/// - `unprotected_right`: reduction in avoid-target right turns
+///   (`target_count(base) - target_count(alt)`, floored at 0, saturated to `u8::MAX`).
+/// - `narrow_m`: reduction in narrow road length (`confirmed + inferred`, m:
+///   `narrow_total_m(base) - narrow_total_m(alt)`, floored at 0, saturated to `u32::MAX`).
+///
+/// Both axes report actual reductions regardless of target kind.
+pub fn avoided_delta(base: &CandidateFacts, alt: &CandidateFacts) -> Avoided {
+    let right_diff = target_count(base).saturating_sub(target_count(alt));
+    let narrow_diff = narrow_total_m(base).saturating_sub(narrow_total_m(alt));
     Avoided {
-        unprotected_right: u8::from(right),
-        narrow_m: 0,
+        unprotected_right: u8::try_from(right_diff).unwrap_or(u8::MAX),
+        narrow_m: u32::try_from(narrow_diff).unwrap_or(u32::MAX),
     }
 }
 
@@ -543,7 +574,7 @@ pub fn build_offer(
         summary: AvoidSummary {
             template_id: AVOID_TEMPLATE_ID.to_owned(),
             delta_eta_ms: delta,
-            avoided: target.avoided,
+            avoided: avoided_delta(base, facts),
         },
     })
 }
@@ -578,10 +609,6 @@ mod tests {
             route_key: key,
             deadline_mono_ms: 0,
             base_eta_ms: 0,
-            avoided: Avoided {
-                unprotected_right: 1,
-                narrow_m: 0,
-            },
             kind: AvoidTargetKind::RightTurn,
             start_progress_cm: 0,
             edge_pair: None,
@@ -622,10 +649,6 @@ mod tests {
             route_key: key.clone(),
             deadline_mono_ms: 0,
             base_eta_ms: 0,
-            avoided: Avoided {
-                unprotected_right: u8::from(kind != AvoidTargetKind::Narrow),
-                narrow_m: 0,
-            },
             kind,
             start_progress_cm: 0,
             edge_pair: Some((1, 2)),
@@ -696,6 +719,88 @@ mod tests {
         assert!(p.within(600_000, 780_000, false));
         assert!(!p.within(600_000, 780_001, false));
         assert!(p.within(600_000, 500_000, false));
+
+        // user max_detour_ratio_permille (03 §3.2 / §5, 07 §1): only tightens, 1000..=1350
+        assert_eq!(p.with_user_max_ratio_permille(None), p);
+        assert_eq!(p.with_user_max_ratio_permille(Some(1_350)), p);
+        let p1100 = p.with_user_max_ratio_permille(Some(1_100));
+        assert_eq!(p1100.ratio_cap_permille, 1_100);
+        // 600 s * 0.10 = 60 s < short_cap 180 s
+        assert_eq!(p1100.cap_ms(600_000, false), 60_000);
+        // tight halves it -> 30 s
+        assert_eq!(p1100.cap_ms(600_000, true), 30_000);
+        // 1000 (0% extra time): only same or faster passes
+        let p1000 = p.with_user_max_ratio_permille(Some(1_000));
+        assert_eq!(p1000.cap_ms(600_000, false), 0);
+        assert!(p1000.within(600_000, 600_000, false));
+        assert!(!p1000.within(600_000, 600_001, false));
+        // never relaxes a stricter policy cap
+        let strict = DetourPolicy {
+            ratio_cap_permille: 1_150,
+            ..p
+        };
+        assert_eq!(
+            strict
+                .with_user_max_ratio_permille(Some(1_300))
+                .ratio_cap_permille,
+            1_150
+        );
+    }
+
+    #[test]
+    fn avoided_delta_computes_saturated_non_negative_reductions() {
+        let mut base: CandidateFacts = serde_json::from_str(include_str!(
+            "../../../../schema/fixtures/valid/candidate-facts.min.json"
+        ))
+        .unwrap();
+        base.counts.right_unprotected = 2;
+        base.counts.right_signal_unknown_protection = 1;
+        base.counts.right_signal_unknown = 1;
+        base.narrow_m.confirmed = 120;
+        base.narrow_m.inferred = 45;
+
+        let mut alt = base.clone();
+        alt.counts.right_unprotected = 1;
+        alt.counts.right_signal_unknown_protection = 0;
+        alt.counts.right_signal_unknown = 0;
+        alt.narrow_m.confirmed = 30;
+        alt.narrow_m.inferred = 15;
+
+        assert_eq!(
+            avoided_delta(&base, &alt),
+            Avoided {
+                unprotected_right: 3,
+                narrow_m: 120,
+            }
+        );
+
+        // Floor at 0 when alt has more hazards than base (no underflow)
+        assert_eq!(
+            avoided_delta(&alt, &base),
+            Avoided {
+                unprotected_right: 0,
+                narrow_m: 0,
+            }
+        );
+
+        // Saturate at u8::MAX and u32::MAX on extreme reductions
+        let mut huge_base = base.clone();
+        huge_base.counts.right_unprotected = 500;
+        huge_base.narrow_m.confirmed = u64::from(u32::MAX) + 100;
+        huge_base.narrow_m.inferred = 50;
+        let mut zero_alt = base;
+        zero_alt.counts.right_unprotected = 0;
+        zero_alt.counts.right_signal_unknown_protection = 0;
+        zero_alt.counts.right_signal_unknown = 0;
+        zero_alt.narrow_m.confirmed = 0;
+        zero_alt.narrow_m.inferred = 0;
+        assert_eq!(
+            avoided_delta(&huge_base, &zero_alt),
+            Avoided {
+                unprotected_right: u8::MAX,
+                narrow_m: u32::MAX,
+            }
+        );
     }
 
     fn spans(ids: &[u64], start: u32, len: u32) -> Vec<(u64, u32, u32)> {

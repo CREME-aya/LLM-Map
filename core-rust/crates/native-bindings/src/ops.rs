@@ -102,14 +102,16 @@ pub fn plan_candidates(s: &mut Session, input: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `dc_route_commit`: `{req_id, expected_route_key, bundle}` (`contracts::route::RouteCommitRequest`).
+/// `dc_route_commit`: `{req_id, expected_route_key, bundle, accepted_avoid_transitions?}`
+/// (`contracts::route::RouteCommitRequest`).
 /// `req_id` is mandatory (`null` / omitted → `E_SCHEMA`). The guard is checked before the
 /// body (`E_STALE` or `E_FORBIDDEN_WHILE_DRIVING`, nothing replaced): `expected_route_key`
 /// against the current route, and `req_id` against unsettled commits Rust issued or `ok`
 /// candidates of the current plan while its selection window is open; then the request is
-/// parsed (`E_SCHEMA`, including a bundle `route_revision` other than "0"), and
-/// `Session::route_commit` checks trip / graph (`E_STALE`) and the bundle body (`E_SCHEMA`),
-/// assigns the revision (current + 1) and makes it the current route.
+/// parsed (`E_SCHEMA`, including a bundle `route_revision` other than "0" or malformed
+/// `accepted_avoid_transitions`), and `Session::route_commit` checks trip / graph (`E_STALE`)
+/// and the bundle body (`E_SCHEMA`), assigns the revision (current + 1) and makes it the
+/// current route.
 pub fn route_commit(s: &mut Session, input: &[u8]) -> Vec<u8> {
     let v: serde_json::Value = match serde_json::from_slice(input) {
         Ok(v) => v,
@@ -148,9 +150,12 @@ pub fn route_commit(s: &mut Session, input: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `dc_avoid_offer_eval(s, {req_id, now_mono_ms, alt_facts, base_facts})` → `{"result": "offered", avoid_offer}`
-/// | `{"result": "declined", reason}` (`Session::avoid_offer_eval`). A malformed request
-/// (including `alt_facts` not matching schema/candidate-facts.schema.json) is `E_SCHEMA`.
+/// `dc_avoid_offer_eval(s, {req_id, now_mono_ms, alt_facts, base_facts,
+/// max_detour_ratio_permille?})` → `{"result": "offered", avoid_offer}` |
+/// `{"result": "override_offered", ...}` | `{"result": "declined", reason}`
+/// (`Session::avoid_offer_eval`). A malformed request (including `alt_facts` not matching
+/// schema/candidate-facts.schema.json or `max_detour_ratio_permille` outside `1000..=1350`)
+/// is `E_SCHEMA`.
 pub fn avoid_offer_eval(s: &mut Session, input: &[u8]) -> Vec<u8> {
     match serde_json::from_slice::<AvoidOfferEvalRequest>(input) {
         Ok(r) => envelope_ok(&s.avoid_offer_eval(&r)),

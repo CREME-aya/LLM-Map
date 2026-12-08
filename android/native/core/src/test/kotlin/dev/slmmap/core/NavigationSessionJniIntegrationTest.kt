@@ -133,7 +133,11 @@ class NavigationSessionJniIntegrationTest {
         // (c) RouteBundle valid fixtures commit via plan_candidates + dc_route_commit (assigning rev "1");
         // invalid route-bundle fixtures fail with E_SCHEMA.
         val validBundles = File(fixturesDir, "valid")
-            .listFiles { f -> f.name.startsWith("route-bundle.") && f.name.endsWith(".json") }
+            .listFiles { f ->
+                f.name.startsWith("route-bundle.") &&
+                    !f.name.startsWith("route-bundle.commit-request.") &&
+                    f.name.endsWith(".json")
+            }
             .orEmpty()
             .sortedBy { it.name }
         assertTrue(validBundles.size >= 2)
@@ -182,7 +186,11 @@ class NavigationSessionJniIntegrationTest {
         }
 
         val invalidBundles = File(fixturesDir, "invalid")
-            .listFiles { f -> f.name.startsWith("route-bundle.") && f.name.endsWith(".json") }
+            .listFiles { f ->
+                f.name.startsWith("route-bundle.") &&
+                    !f.name.startsWith("route-bundle.commit-request.") &&
+                    f.name.endsWith(".json")
+            }
             .orEmpty()
             .sortedBy { it.name }
         assertTrue(invalidBundles.size >= 11)
@@ -1549,6 +1557,360 @@ class NavigationSessionJniIntegrationTest {
 
         override fun stopAll() {
             stopAllCount += 1
+        }
+    }
+
+    /**
+     * Real Rust JNI end-to-end coverage of the remaining 3 avoid-chip items (04 §4.3 / 03 §5):
+     * (1) `accepted_avoid_transitions` on `commitPlanCandidate` + `E_PANIC` `resume` re-supply,
+     * (2) `avoid_offer.summary.avoided.{unprotected_right, narrow_m}` = `base_facts - alt_facts`,
+     * (3) `dc_avoid_offer_eval.max_detour_ratio_permille` tightening + `E_SCHEMA` out of range.
+     */
+    @Test
+    fun avoidChipRemainingThreeItemsThroughRealRustJni() = runTest {
+        val fixturesDir = File(repoRoot(), "schema/fixtures")
+
+        // Validate route-bundle.commit-request.* fixtures directly against real Rust dc_route_commit
+        val validCommitFixtures = File(fixturesDir, "valid")
+            .listFiles { f -> f.name.startsWith("route-bundle.commit-request.") && f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(validCommitFixtures.size >= 2)
+        for (file in validCommitFixtures) {
+            val rawObj = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            val rk = WireCodec.decodeRouteKey(rawObj["bundle"]!!.jsonObject["route_key"]!!.jsonObject)
+            DcSession.open("{}".toByteArray(Charsets.UTF_8), JniCoreApi).getOrThrow().use { s ->
+                val planReq = buildPlanCandidatesRequestJson(rk, planRequestId = "p-commit-fx", nowMonoMs = 0L)
+                val planOut = WireCodec.decodePlanCandidatesOutput(
+                    (WireCodec.decodeEnvelope(s.planCandidates(planReq)) as DcEnvelope.Ok).data,
+                )
+                val firstStart = planOut.plannerCmds.filterIsInstance<PlannerCmd.Start>().first()
+                s.tick(
+                    WireCodec.encodeTickInput(
+                        nowMonoMs = 10L,
+                        fix = null,
+                        events = listOf(
+                            StampedTickEvent(
+                                atMonoMs = 10L,
+                                payload = TickEventPayload.SearchFinished(
+                                    reqId = firstStart.reqId,
+                                    routeKey = firstStart.routeKey,
+                                    graphVersion = firstStart.graphVersion,
+                                    outcome = SearchOutcome.OK,
+                                    factsRef = "f-${firstStart.reqId}",
+                                    engineMs = 10L,
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                val patched = buildJsonObject {
+                    for ((k, v) in rawObj) {
+                        if (k == "req_id") put(k, firstStart.reqId) else put(k, v)
+                    }
+                }
+                val env = WireCodec.decodeEnvelope(s.routeCommit(patched.toString().toByteArray(Charsets.UTF_8)))
+                assertTrue(env is DcEnvelope.Ok, "Valid commit fixture ${file.name} failed: $env")
+            }
+        }
+        val invalidCommitFixtures = File(fixturesDir, "invalid")
+            .listFiles { f -> f.name.startsWith("route-bundle.commit-request.") && f.name.endsWith(".json") }
+            .orEmpty()
+            .sortedBy { it.name }
+        assertTrue(invalidCommitFixtures.size >= 3)
+        for (file in invalidCommitFixtures) {
+            val rawObj = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            val rk = WireCodec.decodeRouteKey(rawObj["bundle"]!!.jsonObject["route_key"]!!.jsonObject)
+            DcSession.open("{}".toByteArray(Charsets.UTF_8), JniCoreApi).getOrThrow().use { s ->
+                val planReq = buildPlanCandidatesRequestJson(rk, planRequestId = "p-commit-bad", nowMonoMs = 0L)
+                val planOut = WireCodec.decodePlanCandidatesOutput(
+                    (WireCodec.decodeEnvelope(s.planCandidates(planReq)) as DcEnvelope.Ok).data,
+                )
+                val firstStart = planOut.plannerCmds.filterIsInstance<PlannerCmd.Start>().first()
+                s.tick(
+                    WireCodec.encodeTickInput(
+                        nowMonoMs = 10L,
+                        fix = null,
+                        events = listOf(
+                            StampedTickEvent(
+                                atMonoMs = 10L,
+                                payload = TickEventPayload.SearchFinished(
+                                    reqId = firstStart.reqId,
+                                    routeKey = firstStart.routeKey,
+                                    graphVersion = firstStart.graphVersion,
+                                    outcome = SearchOutcome.OK,
+                                    factsRef = "f-${firstStart.reqId}",
+                                    engineMs = 10L,
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+                val patched = buildJsonObject {
+                    for ((k, v) in rawObj) {
+                        if (k == "req_id") put(k, firstStart.reqId) else put(k, v)
+                    }
+                }
+                val env = WireCodec.decodeEnvelope(s.routeCommit(patched.toString().toByteArray(Charsets.UTF_8)))
+                assertTrue(
+                    env is DcEnvelope.Err && env.code == DcErrorCodes.SCHEMA,
+                    "Expected E_SCHEMA for ${file.name}, got $env",
+                )
+            }
+        }
+
+        // Load Gate 7 route bundle (right turn at maneuver 1, 250_001 cm -> edges[6] "1006" -> edges[7] "1007").
+        val fxObj = Json.parseToJsonElement(
+            File(repoRoot(), "core-rust/tests/fixtures/route/gate7-side-road-20m.json").readText(Charsets.UTF_8),
+        ).jsonObject
+        val bundleObj = fxObj["bundle"]!!.jsonObject
+        val bundleBytes = bundleObj.toString().toByteArray(Charsets.UTF_8)
+        val rk0 = WireCodec.decodeRouteKey(bundleObj["route_key"]!!.jsonObject)
+        val edges = bundleObj["legs"]!!.jsonArray[0].jsonObject["edges"]!!.jsonArray
+        val m1Accepted = AvoidTransition(
+            edgeIn = edges[6].jsonObject["edge_id"]!!.jsonPrimitive.content,
+            edgeOut = edges[7].jsonObject["edge_id"]!!.jsonPrimitive.content,
+        )
+        val ch0 = bundleObj["legs"]!!.jsonArray[0].jsonObject["chunks"]!!.jsonArray[0].jsonObject
+        val originLat = ch0["origin_e7"]!!.jsonObject["lat"]!!.jsonPrimitive.int
+        val originLon = ch0["origin_e7"]!!.jsonObject["lon"]!!.jsonPrimitive.int
+        val kLon = ch0["k_lon_q16"]!!.jsonPrimitive.long
+        fun fix100m(at: Long) = Fix(
+            atMonoMs = at,
+            latE7 = originLat,
+            lonE7 = (originLon.toLong() + (10_000L * 65_536L / kLon)).toInt(),
+            accCm = 500L,
+            bearingCdeg = 9_000,
+            speedCmS = 1_500L,
+        )
+
+        // (1) NavigationSession: commitPlanCandidate with acceptedAvoidTransitions skips avoid chip,
+        // keeps badge on horizon, and re-supplies accepted_avoid_transitions on E_PANIC resume.
+        val actor = StandardTestDispatcher(testScheduler)
+        var nowMs = 0L
+        val clock = MonotonicClock { nowMs }
+        val faultApi = FaultInjectingJniCoreApi(JniCoreApi)
+        val observer = Gate7Observer()
+        val startedPriorities = CopyOnWriteArrayList<SearchPriority>()
+        val executor = SearchExecutor { req, onComplete ->
+            startedPriorities.add(req.priority)
+            onComplete(
+                SearchExecutionResult(
+                    outcome = SearchOutcome.OK,
+                    engineMs = 50L,
+                    routeBundleJson = bundleBytes,
+                    factsRef = "facts-${req.reqId}",
+                    factsJson = buildMinimalFactsBytes("c1", req.graphVersion, 260_000L),
+                ),
+            )
+            SearchCancellationHandle {}
+        }
+        val session = NavigationSession(
+            coreApi = faultApi,
+            clock = clock,
+            voiceSink = observer,
+            uiSink = observer,
+            searchExecutor = executor,
+            scope = backgroundScope,
+            actorDispatcher = actor,
+            config = NavigationSessionConfig(
+                sessionConfigJson = """{"avoid_chip_lookahead":true,"fix_stale_ms":1000000}""".toByteArray(Charsets.UTF_8),
+            ),
+        )
+        try {
+            val planResp = session.planCandidates(
+                buildPlanCandidatesRequestJson(rk0, planRequestId = "p-accept", nowMonoMs = 0L),
+            )
+            runCurrent()
+            val planOut = WireCodec.decodePlanCandidatesOutput(
+                (WireCodec.decodeEnvelope(planResp.await()) as DcEnvelope.Ok).data,
+            )
+            val baselineReqId = planOut.plannerCmds.filterIsInstance<PlannerCmd.Start>().first().reqId
+            runCurrent()
+
+            val commitDeferred = session.commitPlanCandidate(
+                reqId = baselineReqId,
+                acceptedAvoidTransitions = listOf(m1Accepted),
+            )
+            runCurrent()
+            val outcome = commitDeferred.await()
+            assertTrue(outcome is RouteCommitOutcome.Committed, "Expected Committed, got $outcome")
+
+            startedPriorities.clear()
+            nowMs = 1_000L
+            session.submitFix(fix100m(1_000L))
+            runCurrent()
+            assertTrue(
+                SearchPriority.AVOID_CHIP !in startedPriorities,
+                "Accepted transition must suppress avoid_chip search: $startedPriorities",
+            )
+            val h1 = observer.lastHorizon
+            assertTrue(h1 != null && h1["upcoming"]!!.jsonArray.size >= 2, "Horizon must still list maneuver 1")
+
+            // Trigger E_PANIC and verify Kotlin re-supplies resume.accepted_avoid_transitions
+            faultApi.remainingTickPanics.set(1)
+            nowMs = 2_000L
+            session.submitFix(fix100m(2_000L))
+            runCurrent()
+            assertEquals(2, faultApi.sessionNewConfigs.size, "Expected panic recovery sessionNew")
+            val resumedCfg = faultApi.sessionNewConfigs[1]
+            val resumedAccepted = resumedCfg["resume"]!!.jsonObject["accepted_avoid_transitions"]!!.jsonArray
+            assertEquals(1, resumedAccepted.size)
+            assertEquals(m1Accepted.edgeIn, resumedAccepted[0].jsonObject["edge_in"]!!.jsonPrimitive.content)
+            assertEquals(m1Accepted.edgeOut, resumedAccepted[0].jsonObject["edge_out"]!!.jsonPrimitive.content)
+
+            startedPriorities.clear()
+            nowMs = 3_000L
+            session.submitFix(fix100m(3_000L))
+            runCurrent()
+            assertTrue(
+                SearchPriority.AVOID_CHIP !in startedPriorities,
+                "Accepted transition must stay suppressed after E_PANIC resume: $startedPriorities",
+            )
+        } finally {
+            session.closeAndJoin()
+        }
+
+        // (2) & (3) Real Rust JNI dc_avoid_offer_eval: avoided.{unprotected_right, narrow_m} diff
+        // and max_detour_ratio_permille (tightening + E_SCHEMA out of range).
+        fun factsWith(cid: String, etaMs: Long, ru: Long, nc: Long, ni: Long): ByteArray =
+            """{"candidate_id":"$cid","label":"through_anchor","plan_request_id":"drive","graph_version":"${rk0.graphVersion}","fingerprint":"$cid","legal":true,"complete":true,"eta_ms":$etaMs,"length_m":4000,"counts":{"right_unprotected":$ru,"right_signal_unknown_protection":0,"right_signal_unknown":0,"right_protected":0,"right_entry":0,"merges":0},"narrow_m":{"confirmed":$nc,"inferred":$ni},"unknown_width_residential_m":0,"unknown_length_m":0,"junctions":[],"through_anchors":[]}"""
+                .toByteArray(Charsets.UTF_8)
+
+        var maxDetourSetting: Int? = 1_050 // +5% (~13 s on 260 s base) -> declines +20 s
+        val evalSessionActor = StandardTestDispatcher(testScheduler)
+        var tMs = 0L
+        val evalObserver = Gate7Observer()
+        val evalExecutor = SearchExecutor { req, onComplete ->
+            if (req.priority == SearchPriority.AVOID_CHIP) {
+                onComplete(
+                    SearchExecutionResult(
+                        outcome = SearchOutcome.OK,
+                        engineMs = 100L,
+                        routeBundleJson = bundleBytes,
+                        factsRef = "alt-${req.reqId}",
+                        factsJson = factsWith("alt", 280_000L, ru = 1, nc = 20, ni = 10),
+                        baseFactsRef = "base-${req.reqId}",
+                        baseFactsJson = factsWith("base", 260_000L, ru = 3, nc = 100, ni = 50),
+                    ),
+                )
+            } else {
+                onComplete(
+                    SearchExecutionResult(
+                        outcome = SearchOutcome.OK,
+                        engineMs = 50L,
+                        routeBundleJson = bundleBytes,
+                        factsRef = "f-${req.reqId}",
+                        factsJson = factsWith("base", 260_000L, ru = 3, nc = 100, ni = 50),
+                    ),
+                )
+            }
+            SearchCancellationHandle {}
+        }
+
+        // First run with maxDetourSetting = 1050 -> declined (no avoid_offer on horizon)
+        run {
+            val s = NavigationSession(
+                coreApi = JniCoreApi,
+                clock = MonotonicClock { tMs },
+                voiceSink = evalObserver,
+                uiSink = evalObserver,
+                searchExecutor = evalExecutor,
+                scope = backgroundScope,
+                actorDispatcher = evalSessionActor,
+                config = NavigationSessionConfig(
+                    sessionConfigJson = """{"avoid_chip_lookahead":true,"fix_stale_ms":1000000}""".toByteArray(Charsets.UTF_8),
+                ),
+                maxDetourRatioPermilleProvider = { maxDetourSetting },
+            )
+            try {
+                val p = s.planCandidates(buildPlanCandidatesRequestJson(rk0, "p-detour-1", 0L))
+                runCurrent()
+                val reqId = WireCodec.decodePlanCandidatesOutput(
+                    (WireCodec.decodeEnvelope(p.await()) as DcEnvelope.Ok).data,
+                ).plannerCmds.filterIsInstance<PlannerCmd.Start>().first().reqId
+                runCurrent()
+                val c = s.commitPlanCandidate(reqId)
+                runCurrent()
+                assertTrue(c.await() is RouteCommitOutcome.Committed)
+
+                tMs = 1_000L
+                s.submitFix(fix100m(1_000L))
+                runCurrent()
+                tMs = 1_500L
+                s.submitFix(fix100m(1_500L))
+                runCurrent()
+                val h = evalObserver.lastHorizon!!
+                assertTrue(
+                    "avoid_offer" !in h["upcoming"]!!.jsonArray[1].jsonObject,
+                    "1050 permille must decline +20 s offer: $h",
+                )
+            } finally {
+                s.closeAndJoin()
+            }
+        }
+
+        // Second run with maxDetourSetting = null (policy default 1350) -> offered with avoided diff {2, 120}
+        maxDetourSetting = null
+        evalObserver.resetStepTracking()
+        tMs = 0L
+        run {
+            val s = NavigationSession(
+                coreApi = JniCoreApi,
+                clock = MonotonicClock { tMs },
+                voiceSink = evalObserver,
+                uiSink = evalObserver,
+                searchExecutor = evalExecutor,
+                scope = backgroundScope,
+                actorDispatcher = evalSessionActor,
+                config = NavigationSessionConfig(
+                    sessionConfigJson = """{"avoid_chip_lookahead":true,"fix_stale_ms":1000000}""".toByteArray(Charsets.UTF_8),
+                ),
+                maxDetourRatioPermilleProvider = { maxDetourSetting },
+            )
+            try {
+                val p = s.planCandidates(buildPlanCandidatesRequestJson(rk0, "p-detour-2", 0L))
+                runCurrent()
+                val reqId = WireCodec.decodePlanCandidatesOutput(
+                    (WireCodec.decodeEnvelope(p.await()) as DcEnvelope.Ok).data,
+                ).plannerCmds.filterIsInstance<PlannerCmd.Start>().first().reqId
+                runCurrent()
+                val c = s.commitPlanCandidate(reqId)
+                runCurrent()
+                assertTrue(c.await() is RouteCommitOutcome.Committed)
+
+                tMs = 1_000L
+                s.submitFix(fix100m(1_000L))
+                runCurrent()
+                tMs = 1_500L
+                s.submitFix(fix100m(1_500L))
+                runCurrent()
+                val h = evalObserver.lastHorizon!!
+                val offer = h["upcoming"]!!.jsonArray[1].jsonObject["avoid_offer"]!!.jsonObject
+                val avoided = offer["summary"]!!.jsonObject["avoided"]!!.jsonObject
+                assertEquals(2L, avoided["unprotected_right"]!!.jsonPrimitive.long)
+                assertEquals(120L, avoided["narrow_m"]!!.jsonPrimitive.long)
+            } finally {
+                s.closeAndJoin()
+            }
+        }
+
+        // Out-of-range max_detour_ratio_permille -> E_SCHEMA via real Rust JNI
+        DcSession.open("{}".toByteArray(Charsets.UTF_8), JniCoreApi).getOrThrow().use { s ->
+            for (bad in listOf(999, 1_351)) {
+                val req = WireCodec.buildAvoidOfferEvalRequest(
+                    reqId = "r1",
+                    nowMonoMs = 1_000L,
+                    altFactsJson = factsWith("alt", 260_000L, ru = 0, nc = 0, ni = 0),
+                    baseFactsJson = factsWith("base", 260_000L, ru = 1, nc = 0, ni = 0),
+                    maxDetourRatioPermille = bad,
+                )
+                val env = WireCodec.decodeEnvelope(s.avoidOfferEval(req))
+                assertTrue(
+                    env is DcEnvelope.Err && env.code == DcErrorCodes.SCHEMA,
+                    "Expected E_SCHEMA for max_detour_ratio_permille=$bad, got $env",
+                )
+            }
         }
     }
 

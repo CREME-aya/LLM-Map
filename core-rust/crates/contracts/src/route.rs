@@ -13,7 +13,14 @@
 //! - A chunk is valid for a fix inside the bounding box of its points plus a 1 km margin.
 use crate::common::{RouteKey, U64Str};
 use crate::horizon::Maneuver;
+pub use crate::plan::AvoidTransition;
 use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_non_null_transitions<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<AvoidTransition>>, D::Error> {
+    Vec::<AvoidTransition>::deserialize(d).map(Some)
+}
 
 /// `dc_route_commit` input: `{ req_id, expected_route_key, bundle }`.
 ///
@@ -40,6 +47,17 @@ pub struct RouteCommitRequest {
     #[serde(deserialize_with = "crate::common::required_nullable")]
     pub expected_route_key: Option<RouteKey>,
     pub bundle: RouteBundle,
+    /// Optional (provisional, 04 §4.3 item 5): directed `(edge_in, edge_out)` transitions
+    /// accepted by the user in pre-departure comparison, excluded from avoid-chip offers.
+    /// When `Some`, replaces the session's accepted set (`Some(vec![])` clears it); when
+    /// `None` (omitted), preserves the previous set while `trip_id` and `graph_version` match.
+    /// Explicit `null` is rejected (`E_SCHEMA`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_transitions"
+    )]
+    pub accepted_avoid_transitions: Option<Vec<AvoidTransition>>,
 }
 
 /// `RouteBundle = { route_key, eta_ms, length_cm, legs[], history_pois? }`.
@@ -215,6 +233,10 @@ fn lon_e7<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
 pub struct SessionResume {
     pub route_bundle: RouteBundle,
     pub route_key: RouteKey,
+    /// Optional (provisional, 04 §4.3 item 5 / §3.2): pre-departure accepted `(edge_in, edge_out)`
+    /// transitions re-supplied by Kotlin when recreating the session after `E_PANIC`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_avoid_transitions: Option<Vec<AvoidTransition>>,
 }
 
 impl<'de> Deserialize<'de> for SessionResume {
@@ -234,6 +256,8 @@ impl<'de> Deserialize<'de> for SessionResume {
         struct SessionResumeWire {
             route_bundle: ResumeBundleWire,
             route_key: RouteKey,
+            #[serde(default, deserialize_with = "deserialize_non_null_transitions")]
+            accepted_avoid_transitions: Option<Vec<AvoidTransition>>,
         }
         let w = SessionResumeWire::deserialize(d)?;
         if w.route_key.route_revision.0 == 0 {
@@ -265,6 +289,7 @@ impl<'de> Deserialize<'de> for SessionResume {
                 history_pois: w.route_bundle.history_pois,
             },
             route_key: w.route_key,
+            accepted_avoid_transitions: w.accepted_avoid_transitions,
         })
     }
 }

@@ -232,6 +232,7 @@ fn commit_initial(s: &mut Session, b: &RouteBundle) -> RouteKey {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap()
     .route_key
@@ -828,6 +829,7 @@ fn route_changed_all_four_reasons_signed_delta_and_zero_old_revision_speech() {
             req_id: reroute_req_id,
             expected_route_key: Some(rk1),
             bundle: b2.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -907,6 +909,7 @@ fn route_changed_all_four_reasons_signed_delta_and_zero_old_revision_speech() {
         now_mono_ms: 10_600,
         alt_facts: make_facts(&rk_a1.graph_version, 175_000, 0),
         base_facts: make_facts(&rk_a1.graph_version, 140_000, 1),
+        max_detour_ratio_permille: None,
     }) {
         AvoidOfferEvalResult::Offered { avoid_offer } => avoid_offer,
         other => panic!("expected Offered, got {other:?}"),
@@ -941,6 +944,7 @@ fn route_changed_all_four_reasons_signed_delta_and_zero_old_revision_speech() {
             req_id: avoid_req,
             expected_route_key: Some(rk_a1),
             bundle: avoid_bundle.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -984,6 +988,7 @@ fn route_changed_all_four_reasons_signed_delta_and_zero_old_revision_speech() {
             req_id: undo_req_id,
             expected_route_key: Some(rk_a2),
             bundle: orig.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1065,6 +1070,7 @@ fn route_changed_all_four_reasons_signed_delta_and_zero_old_revision_speech() {
             now_mono_ms: 10_600,
             alt_facts: make_facts(&rk_o1.graph_version, 160_000, 0),
             base_facts: make_facts(&rk_o1.graph_version, 140_000, 1),
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -1093,6 +1099,7 @@ fn route_changed_all_four_reasons_signed_delta_and_zero_old_revision_speech() {
             req_id: ovr_req,
             expected_route_key: Some(rk_o1),
             bundle: ovr_bundle,
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1435,6 +1442,7 @@ fn utterance_tokens_stay_within_64_chars_and_unique_for_long_trip_id() {
         req_id: "r-long".into(),
         expected_route_key: Some(rk1),
         bundle: b2,
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let o4 = tick(&mut s, 15_000, None, vec![]);

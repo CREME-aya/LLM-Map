@@ -83,6 +83,7 @@ fn session(b: &RouteBundle) -> Session {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     s
@@ -499,6 +500,7 @@ fn eta_range_is_a_band_on_the_remaining_time() {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let h = tick(&mut s, 50_000, Some(fix_x(&b, 50_000, 50_000)))
@@ -528,6 +530,7 @@ fn eta_range_is_a_band_on_the_remaining_time() {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let h = tick(&mut s, 50_000, Some(fix_x(&b, 50_000, 50_000)))
@@ -682,6 +685,7 @@ fn window_only_while_tracking() {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let mut frames = vec![tick(&mut s, 0, None).horizon.unwrap()];

@@ -39,7 +39,7 @@ use contracts::tick::{
 };
 use contracts::{ErrorCode, RouteKey};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `dc_session_new` config. TODO(abi-v1): config contents are not specified anywhere;
 /// the provisional search limits (03 §3.1 / 07 §1) and the off-route thresholds (07 §1,
@@ -399,6 +399,12 @@ pub struct Session {
     avoid: AvoidState,
     /// Maneuvers of the current route an avoid chip was tried for (once each).
     avoid_tried: Vec<ManeuverId>,
+    /// Directed `(edge_in, edge_out)` transitions accepted by the user in pre-departure
+    /// comparison (04 §4.3 item 5, provisional): excluded from driving-time avoid-chip offers
+    /// while badges stay shown. Persists across reroute and undo while `trip_id` and
+    /// `graph_version` match; replaced by a `dc_route_commit` carrying
+    /// `accepted_avoid_transitions`, and reset on a different trip or `graph_version`.
+    accepted_avoid_transitions: BTreeSet<(u64, u64)>,
     /// Number of P2 `avoid_chip` preannouncements emitted in this session/trip (persists
     /// across reroute / avoid / override / undo commits; capped at `avoid_cfg.voice_max_per_trip`).
     avoid_voice_count: u32,
@@ -489,6 +495,7 @@ impl Session {
             detour: DetourPolicy::default(),
             avoid: AvoidState::Idle,
             avoid_tried: Vec::new(),
+            accepted_avoid_transitions: BTreeSet::new(),
             avoid_voice_count: 0,
             avoid_voice_wake_ms: None,
             override_state: OverrideState::Idle,
@@ -521,6 +528,12 @@ impl Session {
             let mut loaded = Self::load_resume(&resume)?;
             loaded.assign_route_key(resume.route_key.clone());
             session.current_route_key = Some(loaded.route_key.clone());
+            if let Some(accepted) = resume.accepted_avoid_transitions {
+                session.accepted_avoid_transitions = accepted
+                    .into_iter()
+                    .map(|t| (t.edge_in.0, t.edge_out.0))
+                    .collect();
+            }
             // Load corridor POIs into fresh history scheduler (consent OFF, 0 spoken).
             session.history.on_route_changed(
                 0,
@@ -662,6 +675,12 @@ impl Session {
     /// `dc_route_commit` in planner tests). Any loaded geometry is dropped.
     #[doc(hidden)]
     pub fn set_current_route_key(&mut self, key: RouteKey) {
+        let same_trip_and_graph = self.current_route_key.as_ref().is_some_and(|cur| {
+            cur.trip_id == key.trip_id && cur.graph_version == key.graph_version
+        });
+        if !same_trip_and_graph {
+            self.accepted_avoid_transitions.clear();
+        }
         self.current_route_key = Some(key);
         self.route = None;
         self.aligner = Aligner::new(self.align_cfg);
@@ -740,6 +759,12 @@ impl Session {
     /// The avoid chip state (04 §4.3).
     pub fn avoid_state(&self) -> &AvoidState {
         &self.avoid
+    }
+
+    /// Directed `(edge_in, edge_out)` transitions accepted in pre-departure comparison and
+    /// excluded from driving-time avoid-chip offers (04 §4.3 item 5, provisional).
+    pub fn accepted_avoid_transitions(&self) -> &BTreeSet<(u64, u64)> {
+        &self.accepted_avoid_transitions
     }
 
     /// Number of P2 `avoid_chip` voice preannouncements spoken in this trip (04 §4.3, 05 §5.1).
@@ -1158,10 +1183,22 @@ impl Session {
             self.planner.close_plan_commit_committed();
         }
         let was_finished = self.finished;
+        let same_trip_and_graph = self.current_route_key.as_ref().is_some_and(|cur| {
+            cur.trip_id == loaded.route_key.trip_id
+                && cur.graph_version == loaded.route_key.graph_version
+        });
         let trip_rev_changed = self
             .current_route_key
             .as_ref()
             .is_some_and(|cur| cur.trip_revision != loaded.route_key.trip_revision);
+        if let Some(accepted) = &req.accepted_avoid_transitions {
+            self.accepted_avoid_transitions = accepted
+                .iter()
+                .map(|t| (t.edge_in.0, t.edge_out.0))
+                .collect();
+        } else if !same_trip_and_graph {
+            self.accepted_avoid_transitions.clear();
+        }
         self.current_route_key = Some(loaded.route_key.clone());
         self.history.on_route_changed(
             now,
@@ -2518,6 +2555,10 @@ impl Session {
             let Some(kind) = avoid::target_kind(m) else {
                 continue;
             };
+            let edge_pair = route.edge_pair_at(m.anchor.along_route_cm);
+            if edge_pair.is_some_and(|pair| self.accepted_avoid_transitions.contains(&pair)) {
+                continue;
+            }
             if self.avoid_tried.contains(&m.id) {
                 continue;
             }
@@ -2535,10 +2576,9 @@ impl Session {
                 route_key: key.clone(),
                 deadline_mono_ms: deadline,
                 base_eta_ms: u64::from(route.remaining_ms(progress)),
-                avoided: avoid::avoided(m),
                 kind,
                 start_progress_cm: progress,
-                edge_pair: route.edge_pair_at(m.anchor.along_route_cm),
+                edge_pair,
             });
             break;
         }
@@ -2748,13 +2788,16 @@ impl Session {
         if now >= target.deadline_mono_ms {
             return declined(AvoidDeclineReason::DeadlinePassed);
         }
+        let detour_policy = self
+            .detour
+            .with_user_max_ratio_permille(req.max_detour_ratio_permille);
         match avoid::build_offer(
             &req_id,
             &target,
             &target.route_key.graph_version,
             &req.alt_facts,
             &req.base_facts,
-            &self.detour,
+            &detour_policy,
             self.active_detour == Detour::Tight,
         ) {
             Ok(offer) => {

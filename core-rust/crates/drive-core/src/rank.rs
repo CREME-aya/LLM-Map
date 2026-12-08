@@ -59,19 +59,15 @@ pub fn effective_detour_policy(
     cfg: &DetourPolicyConfig,
     user_max_ratio_permille: Option<u64>,
 ) -> DetourPolicy {
-    let mut ratio_cap = cfg.ratio_cap_permille;
-    if let Some(user_ratio) = user_max_ratio_permille {
-        let clamped = user_ratio.min(USER_MAX_DETOUR_RATIO_CAP_PERMILLE);
-        ratio_cap = ratio_cap.min(clamped);
-    }
     DetourPolicy {
         short_threshold_s: cfg.short_threshold_s,
         short_cap_s: cfg.short_cap_s,
         long_cap_s: cfg.long_cap_s,
         long_cap_ratio_permille: cfg.long_cap_ratio_permille,
-        ratio_cap_permille: ratio_cap,
+        ratio_cap_permille: cfg.ratio_cap_permille,
         tight_factor_permille: cfg.tight_factor_permille,
     }
+    .with_user_max_ratio_permille(user_max_ratio_permille)
 }
 
 /// Combined L2 × L3 axis weight in per-mille (truncated integer division; 03 §3.2).

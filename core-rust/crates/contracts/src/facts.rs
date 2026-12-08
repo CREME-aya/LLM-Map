@@ -83,11 +83,14 @@ pub struct ThroughAnchor {
     pub edge: U64Str,
 }
 
-/// `dc_avoid_offer_eval(s, {req_id, now_mono_ms, alt_facts, base_facts})` (02 §2.1 #11,
-/// docs 2a8a727). Kotlin calls it for `planner_cmds: evaluate_offer{req_id, facts_ref,
-/// base_facts_ref}`: `alt_facts` is the `CandidateFacts` behind `facts_ref` (the
-/// alternative), `base_facts` the one behind `base_facts_ref` (the current route from the
-/// search-start position to the destination). `req_id` must be the waiting avoid search.
+/// `dc_avoid_offer_eval(s, {req_id, now_mono_ms, alt_facts, base_facts,
+/// max_detour_ratio_permille?})` (02 §2.1 #11, 03 §3.2 / §5, docs 2a8a727). Kotlin calls it
+/// for `planner_cmds: evaluate_offer{req_id, facts_ref, base_facts_ref}`: `alt_facts` is the
+/// `CandidateFacts` behind `facts_ref` (the alternative), `base_facts` the one behind
+/// `base_facts_ref` (the current route from the search-start position to the destination).
+/// Optional `max_detour_ratio_permille` (`1000..=1350 | null`, provisional): L2
+/// `profile_weights.max_detour_ratio_permille` applied to avoid-chip detour cap evaluation
+/// (tightening only; `null` / omitted uses the policy default 1350; out-of-range -> `E_SCHEMA`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AvoidOfferEvalRequest {
@@ -95,6 +98,8 @@ pub struct AvoidOfferEvalRequest {
     pub now_mono_ms: MonoMs,
     pub alt_facts: CandidateFacts,
     pub base_facts: CandidateFacts,
+    #[serde(default, deserialize_with = "crate::rank::opt_ratio_permille_u64")]
+    pub max_detour_ratio_permille: Option<u64>,
 }
 
 /// Result of `dc_avoid_offer_eval`, tagged by `"result"` like `dc_validate_override`.

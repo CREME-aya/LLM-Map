@@ -1312,3 +1312,311 @@ fn plan_candidates_budget_deadline_ms_through_c_abi() {
         }
     }
 }
+
+/// C ABI coverage for the remaining 3 avoid-chip items (04 §4.3 / 03 §5):
+/// (1) `dc_route_commit.accepted_avoid_transitions` & `resume.accepted_avoid_transitions` (valid + E_SCHEMA),
+/// (2) `dc_avoid_offer_eval` `summary.avoided.{unprotected_right, narrow_m}` = `base_facts - alt_facts`,
+/// (3) `dc_avoid_offer_eval.max_detour_ratio_permille` (`1000..=1350 | null`, out-of-range -> E_SCHEMA).
+#[test]
+fn avoid_chip_remaining_three_items_through_c_abi() {
+    unsafe {
+        let fx_path = format!(
+            "{}/../../tests/fixtures/route/gate7-side-road-20m.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let fx: Value = serde_json::from_slice(&std::fs::read(fx_path).unwrap()).unwrap();
+        let bundle = fx["bundle"].clone();
+        // Maneuver 1 (right turn at 250_001 cm) lies on edges[6] ("1006") -> edges[7] ("1007").
+        let m1_edge_in = bundle["legs"][0]["edges"][6]["edge_id"].clone();
+        let m1_edge_out = bundle["legs"][0]["edges"][7]["edge_id"].clone();
+
+        let make_plan_and_ok = |s: *mut dc_core::ops::DcSession| -> (String, Value) {
+            let mut snap: Value = serde_json::from_slice(
+                &std::fs::read(schema_fixture_dir("valid").join("trip-plan-snapshot.min.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            snap["trip_id"] = bundle["route_key"]["trip_id"].clone();
+            snap["trip_revision"] = bundle["route_key"]["trip_revision"].clone();
+            snap["graph_version"] = bundle["route_key"]["graph_version"].clone();
+            let p = take(dc_plan_candidates(
+                s,
+                din(&serde_json::to_vec(
+                    &serde_json::json!({"now_mono_ms": 100, "snapshot": snap}),
+                )
+                .unwrap()),
+            ));
+            let req_id = p["data"]["planner_cmds"][0]["req_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let rk = p["data"]["planner_cmds"][0]["route_key"].clone();
+            let fin = serde_json::json!({
+                "now_mono_ms": 200,
+                "events": [{
+                    "at_mono_ms": 200, "kind": "search_finished",
+                    "req_id": req_id, "route_key": rk,
+                    "graph_version": bundle["route_key"]["graph_version"],
+                    "outcome": "ok", "facts_ref": "f1", "engine_ms": 10
+                }]
+            });
+            take(dc_tick(s, din(&serde_json::to_vec(&fin).unwrap())));
+            (req_id, rk)
+        };
+
+        let ch = &bundle["legs"][0]["chunks"][0];
+        let k_lon = ch["k_lon_q16"].as_i64().unwrap();
+        let origin_lat = ch["origin_e7"]["lat"].as_i64().unwrap();
+        let origin_lon = ch["origin_e7"]["lon"].as_i64().unwrap();
+        let fix_100m = |at: u64| {
+            serde_json::json!({
+                "at_mono_ms": at,
+                "lat_e7": origin_lat,
+                "lon_e7": origin_lon + (10_000 * 65_536 / k_lon),
+                "acc_cm": 500,
+                "bearing_cdeg": 9_000,
+                "speed_cm_s": 1_500
+            })
+        };
+
+        // (1a) Invalid accepted_avoid_transitions on dc_route_commit -> E_SCHEMA
+        {
+            let mut s = ptr::null_mut();
+            take(dc_session_new(
+                din(br#"{"avoid_chip_lookahead":true,"fix_stale_ms":1000000}"#),
+                &mut s,
+            ));
+            let (req_id, _) = make_plan_and_ok(s);
+            for bad_field in [
+                serde_json::json!(null),
+                serde_json::json!([{"edge_in": 1, "edge_out": "2"}]),
+                serde_json::json!([{"edge_in": "1", "edge_out": "2", "extra": 1}]),
+            ] {
+                let req = serde_json::json!({
+                    "req_id": req_id,
+                    "expected_route_key": null,
+                    "bundle": bundle,
+                    "accepted_avoid_transitions": bad_field
+                });
+                let v = take(dc_route_commit(s, din(&serde_json::to_vec(&req).unwrap())));
+                assert_eq!(v["ok"], false, "{v}");
+                assert_eq!(v["error"]["code"], "E_SCHEMA", "{v}");
+            }
+
+            // Valid accepted_avoid_transitions skips the right turn at ordinal 1.
+            let ok_req = serde_json::json!({
+                "req_id": req_id,
+                "expected_route_key": null,
+                "bundle": bundle,
+                "accepted_avoid_transitions": [{"edge_in": m1_edge_in, "edge_out": m1_edge_out}]
+            });
+            let v = take(dc_route_commit(
+                s,
+                din(&serde_json::to_vec(&ok_req).unwrap()),
+            ));
+            assert_eq!(v["ok"], true, "{v}");
+            let t = take(dc_tick(
+                s,
+                din(&serde_json::to_vec(&serde_json::json!({
+                    "now_mono_ms": 1_000,
+                    "fix": fix_100m(1_000),
+                    "events": []
+                }))
+                .unwrap()),
+            ));
+            assert_eq!(t["ok"], true, "{t}");
+            assert!(
+                t["data"]["planner_cmds"].as_array().unwrap().is_empty(),
+                "accepted transition must suppress avoid_chip start: {t}"
+            );
+            dc_session_free(s);
+        }
+
+        // (1c) resume.accepted_avoid_transitions invalid -> E_SCHEMA; valid -> skips target
+        {
+            let mut resumed_rk = bundle["route_key"].clone();
+            resumed_rk["route_revision"] = serde_json::json!("2");
+            let bad_cfg = serde_json::json!({
+                "avoid_chip_lookahead": true,
+                "resume": {
+                    "route_bundle": bundle,
+                    "route_key": resumed_rk,
+                    "accepted_avoid_transitions": null
+                }
+            });
+            let mut s = ptr::null_mut();
+            let v = take(dc_session_new(
+                din(&serde_json::to_vec(&bad_cfg).unwrap()),
+                &mut s,
+            ));
+            assert_eq!(v["ok"], false, "{v}");
+            assert_eq!(v["error"]["code"], "E_SCHEMA", "{v}");
+            assert!(s.is_null());
+
+            let ok_cfg = serde_json::json!({
+                "avoid_chip_lookahead": true,
+                "fix_stale_ms": 1_000_000,
+                "resume": {
+                    "route_bundle": bundle,
+                    "route_key": resumed_rk,
+                    "accepted_avoid_transitions": [{"edge_in": m1_edge_in, "edge_out": m1_edge_out}]
+                }
+            });
+            let v = take(dc_session_new(
+                din(&serde_json::to_vec(&ok_cfg).unwrap()),
+                &mut s,
+            ));
+            assert_eq!(v["ok"], true, "{v}");
+            let t = take(dc_tick(
+                s,
+                din(&serde_json::to_vec(&serde_json::json!({
+                    "now_mono_ms": 1_000,
+                    "fix": fix_100m(1_000),
+                    "events": []
+                }))
+                .unwrap()),
+            ));
+            assert!(
+                t["data"]["planner_cmds"].as_array().unwrap().is_empty(),
+                "resumed accepted transition must suppress avoid_chip start: {t}"
+            );
+            dc_session_free(s);
+        }
+
+        // (2) & (3) dc_avoid_offer_eval: avoided.{unprotected_right, narrow_m} diff +
+        // max_detour_ratio_permille validation (E_SCHEMA) & tightening & null default.
+        let gv = bundle["route_key"]["graph_version"].as_str().unwrap();
+        let mk_facts = |cid: &str, eta_ms: u64, ru: u64, nc: u64, ni: u64| {
+            serde_json::json!({
+                "candidate_id": cid, "label": "through_anchor", "plan_request_id": "drive",
+                "graph_version": gv, "fingerprint": cid, "legal": true, "complete": true,
+                "eta_ms": eta_ms, "length_m": 4000,
+                "counts": {"right_unprotected": ru, "right_signal_unknown_protection": 0,
+                           "right_signal_unknown": 0, "right_protected": 0, "right_entry": 0, "merges": 0},
+                "narrow_m": {"confirmed": nc, "inferred": ni},
+                "unknown_width_residential_m": 0, "unknown_length_m": 0,
+                "junctions": [], "through_anchors": []
+            })
+        };
+
+        let start_ready_session = || -> (*mut dc_core::ops::DcSession, String) {
+            let mut s = ptr::null_mut();
+            take(dc_session_new(
+                din(br#"{"avoid_chip_lookahead":true,"fix_stale_ms":1000000}"#),
+                &mut s,
+            ));
+            let (plan_req_id, _) = make_plan_and_ok(s);
+            let committed = take(dc_route_commit(
+                s,
+                din(&serde_json::to_vec(&serde_json::json!({
+                    "req_id": plan_req_id,
+                    "expected_route_key": null,
+                    "bundle": bundle
+                }))
+                .unwrap()),
+            ));
+            assert_eq!(committed["ok"], true, "{committed}");
+            let rk = committed["data"]["route_key"].clone();
+            let t1 = take(dc_tick(
+                s,
+                din(&serde_json::to_vec(&serde_json::json!({
+                    "now_mono_ms": 1_000,
+                    "fix": fix_100m(1_000),
+                    "events": []
+                }))
+                .unwrap()),
+            ));
+            let avoid_req_id = t1["data"]["planner_cmds"][0]["req_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            take(dc_tick(
+                s,
+                din(&serde_json::to_vec(&serde_json::json!({
+                    "now_mono_ms": 1_500,
+                    "events": [{
+                        "at_mono_ms": 1_400, "kind": "search_finished",
+                        "req_id": avoid_req_id, "route_key": rk, "graph_version": gv,
+                        "outcome": "ok", "facts_ref": "alt-1", "base_facts_ref": "base-1",
+                        "engine_ms": 200
+                    }]
+                }))
+                .unwrap()),
+            ));
+            (s, avoid_req_id)
+        };
+
+        // Invalid max_detour_ratio_permille -> E_SCHEMA (and leaves Ready state intact!)
+        {
+            let (s, avoid_req_id) = start_ready_session();
+            let base = mk_facts("base", 260_000, 3, 100, 50);
+            let alt = mk_facts("alt", 280_000, 1, 20, 10);
+            for bad in [
+                serde_json::json!(999),
+                serde_json::json!(1351),
+                serde_json::json!(1100.5),
+                serde_json::json!("1100"),
+            ] {
+                let req = serde_json::json!({
+                    "req_id": avoid_req_id,
+                    "now_mono_ms": 1_600,
+                    "alt_facts": alt,
+                    "base_facts": base,
+                    "max_detour_ratio_permille": bad
+                });
+                let v = take(dc_avoid_offer_eval(
+                    s,
+                    din(&serde_json::to_vec(&req).unwrap()),
+                ));
+                assert_eq!(v["ok"], false, "{bad}: {v}");
+                assert_eq!(v["error"]["code"], "E_SCHEMA", "{bad}: {v}");
+            }
+
+            // Explicit null uses policy default 1350 -> Offered, with base - alt avoided diff.
+            let ok_req = serde_json::json!({
+                "req_id": avoid_req_id,
+                "now_mono_ms": 1_600,
+                "alt_facts": alt,
+                "base_facts": base,
+                "max_detour_ratio_permille": null
+            });
+            let v = take(dc_avoid_offer_eval(
+                s,
+                din(&serde_json::to_vec(&ok_req).unwrap()),
+            ));
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["data"]["result"], "offered", "{v}");
+            assert_eq!(
+                v["data"]["avoid_offer"]["summary"]["avoided"]["unprotected_right"],
+                2
+            );
+            assert_eq!(
+                v["data"]["avoid_offer"]["summary"]["avoided"]["narrow_m"],
+                120
+            );
+            dc_session_free(s);
+        }
+
+        // Tightened max_detour_ratio_permille (1050 = +5% ≈ +13 s on 260 s base) declines +20 s
+        {
+            let (s, avoid_req_id) = start_ready_session();
+            let base = mk_facts("base", 260_000, 2, 0, 0);
+            let alt = mk_facts("alt", 280_000, 0, 0, 0);
+            let req = serde_json::json!({
+                "req_id": avoid_req_id,
+                "now_mono_ms": 1_600,
+                "alt_facts": alt,
+                "base_facts": base,
+                "max_detour_ratio_permille": 1050
+            });
+            let v = take(dc_avoid_offer_eval(
+                s,
+                din(&serde_json::to_vec(&req).unwrap()),
+            ));
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["data"]["result"], "declined", "{v}");
+            assert_eq!(v["data"]["reason"], "over_detour_cap", "{v}");
+            dc_session_free(s);
+        }
+    }
+}

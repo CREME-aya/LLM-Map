@@ -323,7 +323,11 @@ class WireModelsAndDcSessionTest {
         val fixturesDir = File(root, "schema/fixtures")
 
         val validFiles = File(fixturesDir, "valid")
-            .listFiles { f -> f.name.startsWith("route-bundle.") && f.name.endsWith(".json") }
+            .listFiles { f ->
+                f.name.startsWith("route-bundle.") &&
+                    !f.name.startsWith("route-bundle.commit-request.") &&
+                    f.name.endsWith(".json")
+            }
             .orEmpty()
             .sortedBy { it.name }
         assertTrue(validFiles.size >= 2, "Expected >= 2 valid route-bundle fixtures, got ${validFiles.size}")
@@ -371,7 +375,11 @@ class WireModelsAndDcSessionTest {
         assertEquals(minTyped, WireCodec.decodeRouteBundle(resetObj))
 
         val invalidFiles = File(fixturesDir, "invalid")
-            .listFiles { f -> f.name.startsWith("route-bundle.") && f.name.endsWith(".json") }
+            .listFiles { f ->
+                f.name.startsWith("route-bundle.") &&
+                    !f.name.startsWith("route-bundle.commit-request.") &&
+                    f.name.endsWith(".json")
+            }
             .orEmpty()
             .sortedBy { it.name }
         assertTrue(invalidFiles.size >= 11, "Expected >= 11 invalid route-bundle fixtures, got ${invalidFiles.size}")
@@ -468,5 +476,80 @@ class WireModelsAndDcSessionTest {
         val plainRankBytes = WireCodec.buildRankRequest(factsJsonList = emptyList())
         val plainRankObj = Json.parseToJsonElement(String(plainRankBytes, Charsets.UTF_8)).jsonObject
         assertTrue("through_anchor_avoids" !in plainRankObj)
+    }
+
+    @Test
+    fun avoidChipWireBuildersEncodeAcceptedTransitionsResumeAndMaxDetour() {
+        val rk = sampleRouteKey(routeRevision = "2")
+        val bundleBytes = """{"route_key":{"trip_id":"t1","trip_revision":"1","route_revision":"0","graph_version":"g1"}}"""
+            .toByteArray(Charsets.UTF_8)
+        val accepted = listOf(AvoidTransition("100", "200"))
+
+        val commitWithAccepted = Json.parseToJsonElement(
+            String(
+                WireCodec.buildRouteCommitRequest(
+                    reqId = "r1",
+                    expectedRouteKey = null,
+                    bundleJson = bundleBytes,
+                    acceptedAvoidTransitions = accepted,
+                ),
+                Charsets.UTF_8,
+            ),
+        ).jsonObject
+        assertEquals(
+            "100",
+            commitWithAccepted["accepted_avoid_transitions"]!!.jsonArray[0].jsonObject["edge_in"]!!.jsonPrimitive.content,
+        )
+        assertEquals(
+            "200",
+            commitWithAccepted["accepted_avoid_transitions"]!!.jsonArray[0].jsonObject["edge_out"]!!.jsonPrimitive.content,
+        )
+
+        val commitWithoutAccepted = Json.parseToJsonElement(
+            String(
+                WireCodec.buildRouteCommitRequest(
+                    reqId = "r1",
+                    expectedRouteKey = rk,
+                    bundleJson = bundleBytes,
+                ),
+                Charsets.UTF_8,
+            ),
+        ).jsonObject
+        assertTrue("accepted_avoid_transitions" !in commitWithoutAccepted)
+
+        val resumeCfg = WireCodec.buildResumeSessionConfig(
+            baseConfigJson = """{"avoid_chip_lookahead":true}""".toByteArray(Charsets.UTF_8),
+            routeBundleJson = bundleBytes,
+            routeKey = rk,
+            acceptedAvoidTransitions = accepted,
+        )
+        assertEquals(accepted, WireCodec.extractInitialResumeAcceptedAvoidTransitions(resumeCfg))
+
+        val evalWithMaxDetour = Json.parseToJsonElement(
+            String(
+                WireCodec.buildAvoidOfferEvalRequest(
+                    reqId = "r2",
+                    nowMonoMs = 1_600L,
+                    altFactsJson = """{"candidate_id":"alt"}""".toByteArray(Charsets.UTF_8),
+                    baseFactsJson = """{"candidate_id":"base"}""".toByteArray(Charsets.UTF_8),
+                    maxDetourRatioPermille = 1_100,
+                ),
+                Charsets.UTF_8,
+            ),
+        ).jsonObject
+        assertEquals(1_100, evalWithMaxDetour["max_detour_ratio_permille"]!!.jsonPrimitive.content.toInt())
+
+        val evalWithoutMaxDetour = Json.parseToJsonElement(
+            String(
+                WireCodec.buildAvoidOfferEvalRequest(
+                    reqId = "r2",
+                    nowMonoMs = 1_600L,
+                    altFactsJson = """{"candidate_id":"alt"}""".toByteArray(Charsets.UTF_8),
+                    baseFactsJson = """{"candidate_id":"base"}""".toByteArray(Charsets.UTF_8),
+                ),
+                Charsets.UTF_8,
+            ),
+        ).jsonObject
+        assertTrue("max_detour_ratio_permille" !in evalWithoutMaxDetour)
     }
 }

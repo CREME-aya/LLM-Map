@@ -44,6 +44,7 @@ fn request(s: &mut Session, guard: Option<RouteKey>, b: RouteBundle) -> RouteCom
         req_id,
         expected_route_key: guard,
         bundle: b,
+        accepted_avoid_transitions: None,
     }
 }
 
@@ -62,6 +63,7 @@ fn guard_req_id_must_name_an_issued_commit() {
         req_id: req_id.to_owned(),
         expected_route_key: guard,
         bundle: min_bundle(),
+        accepted_avoid_transitions: None,
     };
     // req_id: null is E_SCHEMA at JSON deserialization
     assert!(
@@ -110,9 +112,15 @@ fn schema_fixtures_load_or_are_rejected() {
                 continue;
             }
             let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-            let loaded = serde_json::from_value::<RouteBundle>(v)
-                .map_err(|e| e.to_string())
-                .and_then(|b| LoadedRoute::load(&b));
+            let loaded = if name.starts_with("route-bundle.commit-request.") {
+                serde_json::from_value::<RouteCommitRequest>(v)
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| LoadedRoute::load(&r.bundle))
+            } else {
+                serde_json::from_value::<RouteBundle>(v)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| LoadedRoute::load(&b))
+            };
             assert_eq!(
                 loaded.is_ok(),
                 kind == "valid",
