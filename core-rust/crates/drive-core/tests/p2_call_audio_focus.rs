@@ -298,6 +298,7 @@ fn commit_initial(s: &mut Session, b: &RouteBundle) -> RouteKey {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap()
     .route_key
@@ -468,6 +469,7 @@ fn drive_override_to_confirm(
         now_mono_ms: t0 + 500,
         alt_facts: make_facts(&rk.graph_version, alt_eta_ms, 0, 0),
         base_facts: make_facts(&rk.graph_version, base_eta_ms, 2, 0),
+        max_detour_ratio_permille: None,
     });
     assert!(
         matches!(res, AvoidOfferEvalResult::OverrideOffered { .. }),
@@ -501,6 +503,7 @@ fn drive_override_to_no_route(s: &mut Session, rk: &RouteKey, t0: u64, code_line
         now_mono_ms: t0 + 500,
         alt_facts: make_facts(&rk.graph_version, 1_200_000, 0, 0),
         base_facts: make_facts(&rk.graph_version, 600_000, 2, 0),
+        max_detour_ratio_permille: None,
     });
     assert!(
         matches!(res, AvoidOfferEvalResult::Declined { .. }),
@@ -543,6 +546,7 @@ fn drive_avoid_to_offered(
         now_mono_ms: t0 + 400,
         alt_facts: make_facts(&rk.graph_version, alt_eta, 0, 0),
         base_facts: make_facts(&rk.graph_version, base_eta, base_right, base_narrow),
+        max_detour_ratio_permille: None,
     });
     match eval {
         AvoidOfferEvalResult::Offered { avoid_offer } => (req_id, avoid_offer),
@@ -1055,6 +1059,7 @@ fn override_no_route_suppressed_stopped_and_recovered_on_call_and_audio_focus() 
                 req_id: req_div,
                 expected_route_key: Some(rk.clone()),
                 bundle: alt_past,
+                accepted_avoid_transitions: None,
             })
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Stale);
@@ -1389,6 +1394,7 @@ fn combined_call_and_audio_focus_overlap_route_change_persistence_and_p1_p3_coex
                 req_id: "reroute-1".into(),
                 expected_route_key: Some(rk),
                 bundle: b2,
+                accepted_avoid_transitions: None,
             })
             .unwrap()
             .route_key;

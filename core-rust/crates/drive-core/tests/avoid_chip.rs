@@ -56,6 +56,7 @@ fn session_with(b: &RouteBundle, cfg: SessionConfig) -> Session {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     s
@@ -160,6 +161,7 @@ fn eval(s: &mut Session, now: u64, f: CandidateFacts) -> AvoidOfferEvalResult {
         now_mono_ms: now,
         alt_facts: f,
         base_facts: base,
+        max_detour_ratio_permille: None,
     })
 }
 
@@ -217,7 +219,7 @@ fn trigger_starts_an_avoid_chip_search_with_an_earliest_deadline() {
     let t = s.avoid_state().target().unwrap();
     assert_eq!(t.maneuver_id, h.upcoming[1].maneuver.id);
     assert_eq!(t.deadline_mono_ms, 1_000 + u64::from(e.earliest) - 20_000);
-    assert_eq!(t.avoided.unprotected_right, 1);
+    assert_eq!(t.kind, drive_core::avoid::AvoidTargetKind::RightTurn);
     assert_eq!(t.base_eta_ms, u64::from(s.remaining_eta_ms(1_000).unwrap()));
     assert!(matches!(s.avoid_state(), AvoidState::Searching { req_id, .. } if req_id == "r1"));
 }
@@ -294,8 +296,8 @@ fn trigger_three_ahead_or_within_120_s() {
     assert_eq!(starts(&o, SearchPriority::AvoidChip), vec!["r1".to_owned()]);
     assert_eq!(s.avoid_state().target().unwrap().maneuver_id.ordinal, 3);
     assert_eq!(
-        s.avoid_state().target().unwrap().avoided.unprotected_right,
-        0
+        s.avoid_state().target().unwrap().kind,
+        drive_core::avoid::AvoidTargetKind::Narrow
     );
     // 120 s: at 2.1 km with the first left not passed the target is still 4th, but its
     // earliest is 107.7 s
@@ -345,6 +347,7 @@ fn ok_is_not_committed_and_the_offer_rides_on_its_entry() {
         now_mono_ms: 1_550,
         alt_facts: facts(&k.graph_version, base),
         base_facts: base_facts(&k.graph_version, base),
+        max_detour_ratio_permille: None,
     });
     assert_eq!(
         r,
@@ -450,6 +453,7 @@ fn alternative_must_avoid_the_target_and_not_add_hazards() {
             now_mono_ms: 1_600,
             alt_facts: alt,
             base_facts: base_f,
+            max_detour_ratio_permille: None,
         });
         match r {
             AvoidOfferEvalResult::Offered { .. } => {
@@ -582,7 +586,6 @@ fn narrow_target_b_rule_checks_narrow_m_strictly_and_right_turns_non_increasing(
         tick(&mut s, 1_500, None, vec![finished(1_400, "r1", &k, "ok")]);
         let t = s.avoid_state().target().unwrap();
         assert_eq!(t.kind, drive_core::avoid::AvoidTargetKind::Narrow);
-        assert_eq!(t.avoided.unprotected_right, 0);
         let base_eta = t.base_eta_ms;
         (s, k.graph_version, base_eta)
     };
@@ -600,6 +603,7 @@ fn narrow_target_b_rule_checks_narrow_m_strictly_and_right_turns_non_increasing(
             now_mono_ms: 1_600,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }) {
             AvoidOfferEvalResult::Offered { .. } => None,
             AvoidOfferEvalResult::Declined { reason } => Some(reason),
@@ -799,6 +803,7 @@ fn consent_before_the_deadline_commits() {
             req_id: "r1".into(),
             expected_route_key: Some(k.clone()),
             bundle: alt,
+            accepted_avoid_transitions: None,
         })
         .unwrap();
     assert_eq!(r.route_key.route_revision.0, k.route_revision.0 + 1);
@@ -1068,7 +1073,7 @@ fn gate7_stuck_avoid_chip_blocks_new_chips_until_the_slot_frees() {
     assert_eq!(starts(&o, SearchPriority::AvoidChip), vec!["r2".to_owned()]);
     let t = s.avoid_state().target().unwrap();
     assert_eq!(t.maneuver_id.ordinal, 2);
-    assert_eq!(t.avoided.unprotected_right, 0);
+    assert_eq!(t.kind, drive_core::avoid::AvoidTargetKind::Narrow);
 }
 
 /// A new route (here: the committed alternative) forgets the old chip and lets the
@@ -1084,6 +1089,7 @@ fn route_commit_resets_the_chip() {
         req_id: "r9".into(),
         expected_route_key: Some(k),
         bundle: alt,
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     assert_eq!(*s.avoid_state(), AvoidState::Idle);
@@ -1121,6 +1127,7 @@ fn avoid_search_is_cancelled_on_route_commit_and_late_ok_is_discarded() {
             req_id: "c-next".into(),
             expected_route_key: Some(k1.clone()),
             bundle: next,
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1164,6 +1171,7 @@ fn avoid_search_is_cancelled_on_route_commit_and_late_ok_is_discarded() {
             now_mono_ms: 2_100,
             alt_facts: facts(&k1.graph_version, 1),
             base_facts: base_facts(&k1.graph_version, 1),
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::Declined {
             reason: AvoidDeclineReason::NoPendingResult
@@ -1309,4 +1317,497 @@ fn unknown_width_residential_opens_complex_window_without_starting_avoid_chip() 
         o.planner_cmds
     );
     assert_eq!(*s.avoid_state(), AvoidState::Idle);
+}
+
+// ---- Remaining 3 items (04 §4.3 item 5, avoided.narrow_m, max_detour_ratio_permille) -----
+
+/// Helper: route with maneuver 1 as right turn (`right_signal_unknown`) and maneuver 2 as
+/// confirmed narrow (`< 4.0 m`), returning `(bundle, m1_pair, m2_pair)`.
+fn two_target_route() -> (
+    RouteBundle,
+    contracts::route::AvoidTransition,
+    contracts::route::AvoidTransition,
+) {
+    let mut b = main_line();
+    b.legs[0].maneuvers[2].departure_width_mm =
+        serde_json::from_value(json!({"kind": "confirmed", "value": 3_000, "source_ref": "t"}))
+            .unwrap();
+    let loaded = drive_core::route::LoadedRoute::load(&b).unwrap();
+    let p1 = loaded
+        .edge_pair_at(b.legs[0].maneuvers[1].anchor.along_route_cm)
+        .unwrap();
+    let p2 = loaded
+        .edge_pair_at(b.legs[0].maneuvers[2].anchor.along_route_cm)
+        .unwrap();
+    let to_tr = |(a, c)| contracts::route::AvoidTransition {
+        edge_in: contracts::U64Str(a),
+        edge_out: contracts::U64Str(c),
+    };
+    (b, to_tr(p1), to_tr(p2))
+}
+
+/// 04 §4.3 item 5 (provisional): spots accepted in pre-departure comparison
+/// (`accepted_avoid_transitions` on `dc_route_commit`) are excluded from driving-time
+/// avoid-chip offers while their maneuver & badge evidence remain on `ManeuverHorizon`,
+/// and non-accepted avoid targets on the same route still trigger normally.
+#[test]
+fn pre_departure_accepted_spot_is_skipped_while_badge_stays_and_other_target_triggers() {
+    let (b, p1, _p2) = two_target_route();
+    let mut s = Session::new(config());
+    s.record_plan_ok_for_test("p-init", b.route_key.clone());
+    s.route_commit(&RouteCommitRequest {
+        req_id: "p-init".into(),
+        expected_route_key: None,
+        bundle: b.clone(),
+        accepted_avoid_transitions: Some(vec![p1]),
+    })
+    .unwrap();
+
+    // Tracking at 100 m: maneuver 1 (right turn) is accepted -> skipped, badge stays on horizon;
+    // maneuver 2 (narrow, 3rd upcoming) is NOT accepted -> avoid-chip search starts for ordinal 2.
+    let o = tick(&mut s, 1_000, Some(fix_xy(&b, 1_000, 10_000, 0)), vec![]);
+    let h = o.horizon.as_ref().expect("horizon");
+    assert_eq!(h.upcoming[1].maneuver.id.ordinal, 1);
+    assert!(
+        drive_core::junction::is_avoid_target(&h.upcoming[1].maneuver),
+        "badge evidence stays on the horizon maneuver"
+    );
+    assert!(h.upcoming[1].avoid_offer.is_none());
+    assert_eq!(starts(&o, SearchPriority::AvoidChip), vec!["r1".to_owned()]);
+    assert_eq!(s.avoid_state().target().unwrap().maneuver_id.ordinal, 2);
+}
+
+/// 04 §4.3 item 5 (provisional): `accepted_avoid_transitions` persists across reroute and
+/// avoid/undo commits while `trip_id` and `graph_version` stay the same; a commit carrying
+/// the field replaces the set (empty array clears it); a different trip / graph resets it.
+#[test]
+fn accepted_avoid_transitions_lifetime_reroute_undo_replace_and_reset() {
+    let (b, p1, p2) = two_target_route();
+    let mut s = Session::new(config());
+    s.record_plan_ok_for_test("p-init", b.route_key.clone());
+    s.route_commit(&RouteCommitRequest {
+        req_id: "p-init".into(),
+        expected_route_key: None,
+        bundle: b.clone(),
+        accepted_avoid_transitions: Some(vec![p1]),
+    })
+    .unwrap();
+    assert_eq!(
+        s.accepted_avoid_transitions(),
+        &std::collections::BTreeSet::from([(p1.edge_in.0, p1.edge_out.0)])
+    );
+
+    // 1. Reroute commit (omitted accepted_avoid_transitions, same trip_id & graph_version):
+    //    accepted set is preserved and ordinal 1 is still skipped.
+    let k1 = key(&s);
+    s.issue_commit_for_test("reroute-1", k1.clone());
+    s.route_commit(&RouteCommitRequest {
+        req_id: "reroute-1".into(),
+        expected_route_key: Some(k1),
+        bundle: b.clone(),
+        accepted_avoid_transitions: None,
+    })
+    .unwrap();
+    assert!(s
+        .accepted_avoid_transitions()
+        .contains(&(p1.edge_in.0, p1.edge_out.0)));
+
+    // 2. Trigger avoid chip on ordinal 2 (narrow), consent, commit avoid route, then undo
+    //    (all omitting accepted_avoid_transitions): p1 stays accepted throughout.
+    let o = tick(&mut s, 1_000, Some(fix_xy(&b, 1_000, 10_000, 0)), vec![]);
+    assert_eq!(starts(&o, SearchPriority::AvoidChip), vec!["r1".to_owned()]);
+    assert_eq!(s.avoid_state().target().unwrap().maneuver_id.ordinal, 2);
+    let k2 = key(&s);
+    tick(&mut s, 1_500, None, vec![finished(1_400, "r1", &k2, "ok")]);
+    let base_eta = s.avoid_state().target().unwrap().base_eta_ms;
+    let mut base_f = facts(&k2.graph_version, base_eta);
+    base_f.narrow_m.confirmed = 200;
+    let mut alt_f = facts(&k2.graph_version, base_eta + 20_000);
+    alt_f.narrow_m.confirmed = 50;
+    let AvoidOfferEvalResult::Offered { avoid_offer } =
+        s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: alt_f,
+            base_facts: base_f,
+            max_detour_ratio_permille: None,
+        })
+    else {
+        panic!("expected narrow offer");
+    };
+    let o = tick(
+        &mut s,
+        1_700,
+        None,
+        vec![tap(1_700, &avoid_offer.offer_id, "avoid")],
+    );
+    assert_eq!(commits(&o), vec![("r1".into(), k2.clone())]);
+
+    // Avoid route diverges at its 2nd edge so undo before divergence succeeds.
+    let mut alt_b = b.clone();
+    alt_b.legs[0].edges[1].edge_id = contracts::U64Str(99_999);
+    s.route_commit(&RouteCommitRequest {
+        req_id: "r1".into(),
+        expected_route_key: Some(k2),
+        bundle: alt_b,
+        accepted_avoid_transitions: None,
+    })
+    .unwrap();
+    assert!(s
+        .accepted_avoid_transitions()
+        .contains(&(p1.edge_in.0, p1.edge_out.0)));
+
+    let k3 = key(&s);
+    // Align before divergence (at 150 m) and undo within 5 s of consent (at 2_000 ms).
+    let o_align = tick(&mut s, 1_900, Some(fix_xy(&b, 1_900, 15_000, 0)), vec![]);
+    let started_on_alt = starts(&o_align, SearchPriority::AvoidChip);
+    let o = tick(
+        &mut s,
+        2_000,
+        None,
+        vec![tap(2_000, &avoid_offer.offer_id, "undo")],
+    );
+    assert_eq!(commits(&o), vec![("undo-r1".into(), k3.clone())]);
+    s.route_commit(&RouteCommitRequest {
+        req_id: "undo-r1".into(),
+        expected_route_key: Some(k3.clone()),
+        bundle: b.clone(),
+        accepted_avoid_transitions: None,
+    })
+    .unwrap();
+    // Free the search slot if alt_b started an avoid search at t=1_900 (cancelled on route_commit).
+    let cancel_events: Vec<Value> = started_on_alt
+        .iter()
+        .map(|rid| finished(2_400, rid, &k3, "cancelled"))
+        .collect();
+    assert!(
+        s.accepted_avoid_transitions()
+            .contains(&(p1.edge_in.0, p1.edge_out.0)),
+        "p1 must remain accepted after undo"
+    );
+    // After undo, p1 is still accepted and ordinal 2 was tried before undo -> no new search.
+    let o = tick(
+        &mut s,
+        2_500,
+        Some(fix_xy(&b, 2_500, 15_000, 0)),
+        cancel_events,
+    );
+    assert!(starts(&o, SearchPriority::AvoidChip).is_empty());
+
+    // 3. Commit carrying accepted_avoid_transitions replaces the set ([p2]): ordinal 1 now triggers!
+    let k4 = key(&s);
+    s.issue_commit_for_test("replace-1", k4.clone());
+    s.route_commit(&RouteCommitRequest {
+        req_id: "replace-1".into(),
+        expected_route_key: Some(k4),
+        bundle: b.clone(),
+        accepted_avoid_transitions: Some(vec![p2]),
+    })
+    .unwrap();
+    assert_eq!(
+        s.accepted_avoid_transitions(),
+        &std::collections::BTreeSet::from([(p2.edge_in.0, p2.edge_out.0)])
+    );
+    let o = tick(&mut s, 3_000, Some(fix_xy(&b, 3_000, 10_000, 0)), vec![]);
+    assert!(!starts(&o, SearchPriority::AvoidChip).is_empty());
+    assert_eq!(s.avoid_state().target().unwrap().maneuver_id.ordinal, 1);
+
+    // 4. Commit carrying empty array clears the set completely.
+    let k5 = key(&s);
+    s.issue_commit_for_test("clear-1", k5.clone());
+    s.route_commit(&RouteCommitRequest {
+        req_id: "clear-1".into(),
+        expected_route_key: Some(k5),
+        bundle: b.clone(),
+        accepted_avoid_transitions: Some(vec![]),
+    })
+    .unwrap();
+    assert!(s.accepted_avoid_transitions().is_empty());
+
+    // 5. Switching to a different trip_id / graph_version resets the accepted set.
+    let k6 = key(&s);
+    s.issue_commit_for_test("reseed-1", k6.clone());
+    s.route_commit(&RouteCommitRequest {
+        req_id: "reseed-1".into(),
+        expected_route_key: Some(k6),
+        bundle: b,
+        accepted_avoid_transitions: Some(vec![p1]),
+    })
+    .unwrap();
+    assert!(!s.accepted_avoid_transitions().is_empty());
+    let mut other_trip = key(&s);
+    other_trip.trip_id = "trip-other".into();
+    s.set_current_route_key(other_trip);
+    assert!(s.accepted_avoid_transitions().is_empty());
+}
+
+/// 04 §4.3 item 5 / §3.2 (provisional): `E_PANIC` resume does not carry accepted transitions
+/// implicitly in Rust; Kotlin re-supplies them via `SessionResume.accepted_avoid_transitions`.
+#[test]
+fn resume_restores_accepted_avoid_transitions_only_when_resupplied() {
+    let (b, p1, _p2) = two_target_route();
+    let mut resumed_rk = b.route_key.clone();
+    resumed_rk.route_revision = contracts::U64Str(3);
+
+    // Without accepted_avoid_transitions: ordinal 1 triggers avoid chip.
+    let mut s_plain = Session::try_new(SessionConfig {
+        resume: Some(contracts::route::SessionResume {
+            route_bundle: b.clone(),
+            route_key: resumed_rk.clone(),
+            accepted_avoid_transitions: None,
+        }),
+        ..config()
+    })
+    .unwrap();
+    assert!(s_plain.accepted_avoid_transitions().is_empty());
+    let o = tick(
+        &mut s_plain,
+        1_000,
+        Some(fix_xy(&b, 1_000, 10_000, 0)),
+        vec![],
+    );
+    assert_eq!(starts(&o, SearchPriority::AvoidChip), vec!["r1".to_owned()]);
+    assert_eq!(
+        s_plain.avoid_state().target().unwrap().maneuver_id.ordinal,
+        1
+    );
+
+    // With accepted_avoid_transitions: ordinal 1 is skipped and ordinal 2 triggers instead.
+    let mut s_resumed = Session::try_new(SessionConfig {
+        resume: Some(contracts::route::SessionResume {
+            route_bundle: b.clone(),
+            route_key: resumed_rk,
+            accepted_avoid_transitions: Some(vec![p1]),
+        }),
+        ..config()
+    })
+    .unwrap();
+    assert!(s_resumed
+        .accepted_avoid_transitions()
+        .contains(&(p1.edge_in.0, p1.edge_out.0)));
+    let o = tick(
+        &mut s_resumed,
+        1_000,
+        Some(fix_xy(&b, 1_000, 10_000, 0)),
+        vec![],
+    );
+    assert_eq!(starts(&o, SearchPriority::AvoidChip), vec!["r1".to_owned()]);
+    assert_eq!(
+        s_resumed
+            .avoid_state()
+            .target()
+            .unwrap()
+            .maneuver_id
+            .ordinal,
+        2
+    );
+}
+
+/// 04 §2 / §4.3 (provisional): `AvoidOffer.summary.avoided.{unprotected_right, narrow_m}`
+/// reports `base_facts - alt_facts` reductions (confirmed + inferred for `narrow_m`, all
+/// avoid-target right-turn counts for `unprotected_right`), without zeroing the non-target
+/// axis when the target is right-turn-only or narrow-only.
+#[test]
+fn avoided_summary_uses_base_minus_alt_diff_for_narrow_m_and_unprotected_right() {
+    // Case 1: Right-turn-only target that also reduces narrow_m (confirmed + inferred)
+    // and removes 2 avoid-target right turns across the 3 right-turn count buckets.
+    {
+        let (mut s, _, _) = started(config());
+        let k = key(&s);
+        tick(&mut s, 1_500, None, vec![finished(1_400, "r1", &k, "ok")]);
+        let t = s.avoid_state().target().unwrap();
+        assert_eq!(t.kind, drive_core::avoid::AvoidTargetKind::RightTurn);
+        let base_eta = t.base_eta_ms;
+
+        let mut base_f = facts(&k.graph_version, base_eta);
+        base_f.candidate_id = "c-base".into();
+        base_f.counts.right_unprotected = 1;
+        base_f.counts.right_signal_unknown_protection = 1;
+        base_f.counts.right_signal_unknown = 1;
+        base_f.narrow_m.confirmed = 100;
+        base_f.narrow_m.inferred = 50;
+
+        let mut alt_f = facts(&k.graph_version, base_eta + 20_000);
+        alt_f.counts.right_unprotected = 1;
+        alt_f.narrow_m.confirmed = 30;
+        alt_f.narrow_m.inferred = 10;
+
+        let AvoidOfferEvalResult::Offered { avoid_offer } =
+            s.avoid_offer_eval(&AvoidOfferEvalRequest {
+                req_id: "r1".into(),
+                now_mono_ms: 1_600,
+                alt_facts: alt_f,
+                base_facts: base_f,
+                max_detour_ratio_permille: None,
+            })
+        else {
+            panic!("expected right-turn offer");
+        };
+        assert_eq!(avoid_offer.summary.avoided.unprotected_right, 2);
+        assert_eq!(avoid_offer.summary.avoided.narrow_m, 110);
+    }
+
+    // Case 2: Narrow-only target reducing narrow_m (confirmed + inferred) by 130 m and
+    // incidentally reducing 1 avoid-target right turn.
+    {
+        let mut b = main_line();
+        b.legs[0].maneuvers[1].arrow = contracts::horizon::Arrow::Left;
+        b.legs[0].maneuvers[1].departure_width_mm =
+            serde_json::from_value(json!({"kind": "confirmed", "value": 3_000, "source_ref": "t"}))
+                .unwrap();
+        let mut s = session_with(&b, config());
+        tick(&mut s, 1_000, Some(fix_xy(&b, 1_000, 10_000, 0)), vec![]);
+        let k = key(&s);
+        tick(&mut s, 1_500, None, vec![finished(1_400, "r1", &k, "ok")]);
+        let t = s.avoid_state().target().unwrap();
+        assert_eq!(t.kind, drive_core::avoid::AvoidTargetKind::Narrow);
+        let base_eta = t.base_eta_ms;
+
+        let mut base_f = facts(&k.graph_version, base_eta);
+        base_f.candidate_id = "c-base".into();
+        base_f.counts.right_unprotected = 2;
+        base_f.narrow_m.confirmed = 120;
+        base_f.narrow_m.inferred = 45;
+
+        let mut alt_f = facts(&k.graph_version, base_eta + 15_000);
+        alt_f.counts.right_unprotected = 1;
+        alt_f.narrow_m.confirmed = 20;
+        alt_f.narrow_m.inferred = 15;
+
+        let AvoidOfferEvalResult::Offered { avoid_offer } =
+            s.avoid_offer_eval(&AvoidOfferEvalRequest {
+                req_id: "r1".into(),
+                now_mono_ms: 1_600,
+                alt_facts: alt_f,
+                base_facts: base_f,
+                max_detour_ratio_permille: None,
+            })
+        else {
+            panic!("expected narrow offer");
+        };
+        assert_eq!(avoid_offer.summary.avoided.unprotected_right, 1);
+        assert_eq!(avoid_offer.summary.avoided.narrow_m, 130);
+    }
+}
+
+/// 03 §3.2 / §5, 07 §1 (provisional): `dc_avoid_offer_eval` accepts optional
+/// `max_detour_ratio_permille` (`1000..=1350 | null`). `None` / `null` use policy default
+/// 1350; smaller values tighten the detour cap (and combine with L3 `Detour::Tight`).
+#[test]
+fn avoid_offer_eval_applies_profile_max_detour_ratio_permille() {
+    let setup_ready = |tight: bool| {
+        let (mut s, _, _) = started(config());
+        if tight {
+            s.set_active_detour_for_test(contracts::override_types::Detour::Tight, None);
+        }
+        let k = key(&s);
+        tick(&mut s, 1_500, None, vec![finished(1_400, "r1", &k, "ok")]);
+        let base_eta = s.avoid_state().target().unwrap().base_eta_ms;
+        (s, k.graph_version, base_eta)
+    };
+
+    // Policy default (omitted / None = 1350): allows base * 0.35 (≈ 91 s for 260 s base_eta).
+    {
+        let (mut s, gv, base_eta) = setup_ready(false);
+        let cap_1100 = base_eta * 100 / 1_000;
+        let r = s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: facts(&gv, base_eta + cap_1100 + 10_000),
+            base_facts: base_facts(&gv, base_eta),
+            max_detour_ratio_permille: None,
+        });
+        assert!(matches!(r, AvoidOfferEvalResult::Offered { .. }), "{r:?}");
+    }
+
+    // Tightened to 1100 (10%): base + cap_1100 passes, base + cap_1100 + 1 fails OverDetourCap.
+    {
+        let (mut s, gv, base_eta) = setup_ready(false);
+        let cap_1100 = base_eta * 100 / 1_000;
+        let r = s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: facts(&gv, base_eta + cap_1100),
+            base_facts: base_facts(&gv, base_eta),
+            max_detour_ratio_permille: Some(1_100),
+        });
+        assert!(matches!(r, AvoidOfferEvalResult::Offered { .. }), "{r:?}");
+    }
+    {
+        let (mut s, gv, base_eta) = setup_ready(false);
+        let cap_1100 = base_eta * 100 / 1_000;
+        let r = s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: facts(&gv, base_eta + cap_1100 + 1),
+            base_facts: base_facts(&gv, base_eta),
+            max_detour_ratio_permille: Some(1_100),
+        });
+        assert_eq!(
+            r,
+            AvoidOfferEvalResult::Declined {
+                reason: AvoidDeclineReason::OverDetourCap
+            }
+        );
+    }
+
+    // Boundary 1000 (0% extra detour): equal ETA passes, +1 ms is OverDetourCap.
+    {
+        let (mut s, gv, base_eta) = setup_ready(false);
+        let r = s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: facts(&gv, base_eta),
+            base_facts: base_facts(&gv, base_eta),
+            max_detour_ratio_permille: Some(1_000),
+        });
+        assert!(matches!(r, AvoidOfferEvalResult::Offered { .. }), "{r:?}");
+    }
+    {
+        let (mut s, gv, base_eta) = setup_ready(false);
+        let r = s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: facts(&gv, base_eta + 1),
+            base_facts: base_facts(&gv, base_eta),
+            max_detour_ratio_permille: Some(1_000),
+        });
+        assert_eq!(
+            r,
+            AvoidOfferEvalResult::Declined {
+                reason: AvoidDeclineReason::OverDetourCap
+            }
+        );
+    }
+
+    // Combined with L3 Detour::Tight: 1100 cap is halved (tight_factor 500 permille).
+    {
+        let (mut s, gv, base_eta) = setup_ready(true);
+        let cap_tight = (base_eta * 100 / 1_000) * 500 / 1_000;
+        let r = s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: facts(&gv, base_eta + cap_tight),
+            base_facts: base_facts(&gv, base_eta),
+            max_detour_ratio_permille: Some(1_100),
+        });
+        assert!(matches!(r, AvoidOfferEvalResult::Offered { .. }), "{r:?}");
+    }
+    {
+        let (mut s, gv, base_eta) = setup_ready(true);
+        let cap_tight = (base_eta * 100 / 1_000) * 500 / 1_000;
+        let r = s.avoid_offer_eval(&AvoidOfferEvalRequest {
+            req_id: "r1".into(),
+            now_mono_ms: 1_600,
+            alt_facts: facts(&gv, base_eta + cap_tight + 1),
+            base_facts: base_facts(&gv, base_eta),
+            max_detour_ratio_permille: Some(1_100),
+        });
+        assert_eq!(
+            r,
+            AvoidOfferEvalResult::Declined {
+                reason: AvoidDeclineReason::OverDetourCap
+            }
+        );
+    }
 }

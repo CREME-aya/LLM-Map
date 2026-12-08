@@ -503,6 +503,7 @@ fn first_route_committed_by_plan_candidate_req_id() {
             req_id: "r99".into(),
             expected_route_key: None,
             bundle: b.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err()
         .code,
@@ -514,6 +515,7 @@ fn first_route_committed_by_plan_candidate_req_id() {
             req_id: "r2".into(),
             expected_route_key: None,
             bundle: min_bundle_for("t1", 4, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err()
         .code,
@@ -525,6 +527,7 @@ fn first_route_committed_by_plan_candidate_req_id() {
             req_id: "r2".into(),
             expected_route_key: None,
             bundle: b.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap();
     assert_eq!(r.route_key.trip_revision, U64Str(3));
@@ -539,6 +542,7 @@ fn first_route_committed_by_plan_candidate_req_id() {
             req_id: "r1".into(),
             expected_route_key: Some(r.route_key),
             bundle: b,
+            accepted_avoid_transitions: None,
         })
         .unwrap_err()
         .code,
@@ -560,6 +564,7 @@ fn mid_trip_replan_advances_trip_revision_without_resetting_route_revision() {
             req_id: "r1".into(),
             expected_route_key: None,
             bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -573,6 +578,7 @@ fn mid_trip_replan_advances_trip_revision_without_resetting_route_revision() {
             req_id: "rr1".into(),
             expected_route_key: Some(k1.clone()),
             bundle: min_bundle_for("t1", 4, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err()
         .code,
@@ -583,6 +589,7 @@ fn mid_trip_replan_advances_trip_revision_without_resetting_route_revision() {
             req_id: "rr1".into(),
             expected_route_key: Some(k1),
             bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -601,6 +608,7 @@ fn mid_trip_replan_advances_trip_revision_without_resetting_route_revision() {
             req_id: r2.clone(),
             expected_route_key: Some(k2.clone()),
             bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err()
         .code,
@@ -612,6 +620,7 @@ fn mid_trip_replan_advances_trip_revision_without_resetting_route_revision() {
             req_id: r2,
             expected_route_key: Some(k2),
             bundle: min_bundle_for("t1", 4, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -629,6 +638,7 @@ fn mid_trip_replan_advances_trip_revision_without_resetting_route_revision() {
             req_id: r3,
             expected_route_key: Some(k3.clone()),
             bundle: min_bundle_for("t1", 6, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err()
         .code,
@@ -648,6 +658,7 @@ fn mid_trip_replan_advances_trip_revision_without_resetting_route_revision() {
             req_id: r4,
             expected_route_key: Some(k3),
             bundle: min_bundle_for("t1", 4, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -675,6 +686,7 @@ fn old_plan_candidate_returns_e_stale() {
             req_id: "r1".into(),
             expected_route_key: None,
             bundle: b.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err()
         .code,
@@ -687,6 +699,7 @@ fn old_plan_candidate_returns_e_stale() {
             req_id: r2,
             expected_route_key: None,
             bundle: b,
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -718,6 +731,7 @@ fn plan_candidate_after_driving_returns_forbidden_while_driving() {
             req_id: "r1".into(),
             expected_route_key: None,
             bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -743,6 +757,7 @@ fn plan_candidate_after_driving_returns_forbidden_while_driving() {
             req_id: "r1".into(),
             expected_route_key: None,
             bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::ForbiddenWhileDriving);
@@ -759,6 +774,7 @@ fn plan_candidate_after_driving_returns_forbidden_while_driving() {
             req_id: "r1".into(),
             expected_route_key: None,
             bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -776,6 +792,7 @@ fn plan_candidate_after_driving_returns_forbidden_while_driving() {
             req_id: r2,
             expected_route_key: Some(k1.clone()),
             bundle: min_bundle_for("t1", 4, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err()
         .code,
@@ -788,6 +805,7 @@ fn plan_candidate_after_driving_returns_forbidden_while_driving() {
             req_id: "rr-drive".into(),
             expected_route_key: Some(k1),
             bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -837,6 +855,7 @@ fn drive_start_hold_resets_on_slow_missing_speed_or_low_accuracy_fix() {
                 req_id: "r1".into(),
                 expected_route_key: None,
                 bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+                accepted_avoid_transitions: None,
             })
             .unwrap_err()
             .code,
@@ -1236,6 +1255,7 @@ fn condition3_user_comparison_issues_both_and_reopens_only_unissued_kinds() {
             req_id: "r1".into(),
             expected_route_key: None,
             bundle: min_bundle_for("t1", 3, "jp-2026.11.0"),
+            accepted_avoid_transitions: None,
         })
         .unwrap();
         let o = s.plan_candidates_req(&stage2_req(6_500, &snap, vec![base, alt], true));

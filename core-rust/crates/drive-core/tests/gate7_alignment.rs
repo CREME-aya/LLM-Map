@@ -73,6 +73,7 @@ fn replay(name: &str) -> Run {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle,
+        accepted_avoid_transitions: None,
     })
     .unwrap_or_else(|e| panic!("{name}: {e:?}"));
     let mut steps = Vec::new();

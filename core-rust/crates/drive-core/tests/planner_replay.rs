@@ -70,6 +70,7 @@ fn commit(s: &mut Session, b: &RouteBundle) {
         req_id,
         expected_route_key: guard,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
 }

@@ -1032,21 +1032,40 @@ object WireCodec {
         decodeRouteKey(data.jsonObject.requireObject("route_key"))
 
     /**
-     * Assembles `{req_id, expected_route_key, bundle}` without re-serializing [bundleJson].
+     * Assembles `{req_id, expected_route_key, bundle, accepted_avoid_transitions?}` without
+     * re-serializing [bundleJson].
      */
     fun buildRouteCommitRequest(
         reqId: String,
         expectedRouteKey: RouteKey?,
         bundleJson: ByteArray,
+        acceptedAvoidTransitions: List<AvoidTransition>? = null,
     ): ByteArray {
-        val out = ByteArrayOutputStream(bundleJson.size + 192)
+        val acceptedJson = acceptedAvoidTransitions?.let(::encodeAvoidTransitionsArray)
+        val out = ByteArrayOutputStream(bundleJson.size + (acceptedJson?.size ?: 0) + 224)
         val reqIdLiteral = JsonPrimitive(reqId).toString()
         val expectedLiteral = expectedRouteKey?.let { encodeRouteKey(it).toString() } ?: "null"
         out.write("""{"req_id":$reqIdLiteral,"expected_route_key":$expectedLiteral,"bundle":""".toByteArray(Charsets.UTF_8))
         out.write(bundleJson)
+        if (acceptedJson != null) {
+            out.write(""","accepted_avoid_transitions":""".toByteArray(Charsets.UTF_8))
+            out.write(acceptedJson)
+        }
         out.write('}'.code)
         return out.toByteArray()
     }
+
+    private fun encodeAvoidTransitionsArray(transitions: List<AvoidTransition>): ByteArray =
+        buildJsonArray {
+            for (t in transitions) {
+                add(
+                    buildJsonObject {
+                        put("edge_in", t.edgeIn)
+                        put("edge_out", t.edgeOut)
+                    },
+                )
+            }
+        }.toString().toByteArray(Charsets.UTF_8)
 
     /**
      * Assembles `{facts: [...], policy?, profile?, through_anchor_avoids?}` embedding each raw
@@ -1102,21 +1121,25 @@ object WireCodec {
     }
 
     /**
-     * Assembles `{req_id, now_mono_ms, alt_facts, base_facts}` without re-serializing either
-     * `CandidateFacts` byte slice.
+     * Assembles `{req_id, now_mono_ms, alt_facts, base_facts, max_detour_ratio_permille?}` without
+     * re-serializing either `CandidateFacts` byte slice.
      */
     fun buildAvoidOfferEvalRequest(
         reqId: String,
         nowMonoMs: Long,
         altFactsJson: ByteArray,
         baseFactsJson: ByteArray,
+        maxDetourRatioPermille: Int? = null,
     ): ByteArray {
-        val out = ByteArrayOutputStream(altFactsJson.size + baseFactsJson.size + 128)
+        val out = ByteArrayOutputStream(altFactsJson.size + baseFactsJson.size + 192)
         val reqIdLiteral = JsonPrimitive(reqId).toString()
         out.write("""{"req_id":$reqIdLiteral,"now_mono_ms":$nowMonoMs,"alt_facts":""".toByteArray(Charsets.UTF_8))
         out.write(altFactsJson)
         out.write(""","base_facts":""".toByteArray(Charsets.UTF_8))
         out.write(baseFactsJson)
+        if (maxDetourRatioPermille != null) {
+            out.write(""","max_detour_ratio_permille":$maxDetourRatioPermille""".toByteArray(Charsets.UTF_8))
+        }
         out.write('}'.code)
         return out.toByteArray()
     }
@@ -1141,13 +1164,14 @@ object WireCodec {
     }
 
     /**
-     * Attaches `"resume": { "route_bundle": ..., "route_key": ... }` to [baseConfigJson]
-     * for `E_PANIC` session recreation (docs 04 §3.2).
+     * Attaches `"resume": { "route_bundle": ..., "route_key": ..., "accepted_avoid_transitions"?: ... }`
+     * to [baseConfigJson] for `E_PANIC` session recreation (docs 04 §3.2 / §4.3 item 5).
      */
     fun buildResumeSessionConfig(
         baseConfigJson: ByteArray,
         routeBundleJson: ByteArray,
         routeKey: RouteKey,
+        acceptedAvoidTransitions: List<AvoidTransition>? = null,
     ): ByteArray {
         val baseObj = json.parseToJsonElement(String(baseConfigJson, Charsets.UTF_8)).jsonObject
         val baseWithoutResume = buildJsonObject {
@@ -1160,7 +1184,8 @@ object WireCodec {
             "Session config JSON must be an object"
         }
         val inner = baseStr.substring(1, baseStr.length - 1)
-        val out = ByteArrayOutputStream(baseConfigJson.size + routeBundleJson.size + 192)
+        val acceptedJson = acceptedAvoidTransitions?.let(::encodeAvoidTransitionsArray)
+        val out = ByteArrayOutputStream(baseConfigJson.size + routeBundleJson.size + (acceptedJson?.size ?: 0) + 256)
         out.write('{'.code)
         if (inner.isNotEmpty()) {
             out.write(inner.toByteArray(Charsets.UTF_8))
@@ -1170,6 +1195,10 @@ object WireCodec {
         out.write(routeBundleJson)
         out.write(""","route_key":""".toByteArray(Charsets.UTF_8))
         out.write(encodeRouteKey(routeKey).toString().toByteArray(Charsets.UTF_8))
+        if (acceptedJson != null) {
+            out.write(""","accepted_avoid_transitions":""".toByteArray(Charsets.UTF_8))
+            out.write(acceptedJson)
+        }
         out.write("}}".toByteArray(Charsets.UTF_8))
         return out.toByteArray()
     }
@@ -1183,6 +1212,22 @@ object WireCodec {
         val routeKey = decodeRouteKey(resumeObj.requireObject("route_key"))
         val routeBundle = resumeObj.requireObject("route_bundle").toString().toByteArray(Charsets.UTF_8)
         return routeKey to routeBundle
+    }
+
+    /**
+     * Extracts `resume.accepted_avoid_transitions` if the initial config already carries it.
+     */
+    fun extractInitialResumeAcceptedAvoidTransitions(configJson: ByteArray): List<AvoidTransition>? {
+        val root = json.parseToJsonElement(String(configJson, Charsets.UTF_8)).jsonObject
+        val resumeObj = root["resume"]?.takeUnless { it is JsonNull }?.jsonObject ?: return null
+        val arr = resumeObj["accepted_avoid_transitions"]?.takeUnless { it is JsonNull }?.jsonArray ?: return null
+        return arr.map { el ->
+            val obj = el.jsonObject
+            AvoidTransition(
+                edgeIn = obj.requireString("edge_in"),
+                edgeOut = obj.requireString("edge_out"),
+            )
+        }
     }
 
     private fun withRouteRevisionZero(routeKeyObj: JsonObject): JsonObject = buildJsonObject {

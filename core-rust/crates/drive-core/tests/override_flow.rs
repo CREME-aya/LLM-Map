@@ -122,6 +122,7 @@ fn session_on(b: &RouteBundle) -> (Session, RouteKey) {
             req_id: "p-init".into(),
             expected_route_key: None,
             bundle: b.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap();
     (s, res.route_key)
@@ -479,6 +480,7 @@ fn min_improvement_30s_exact_passes_and_under_fails() {
         now_mono_ms: 10_600,
         alt_facts: alt_exact,
         base_facts: base.clone(),
+        max_detour_ratio_permille: None,
     });
     match eval_res {
         AvoidOfferEvalResult::OverrideOffered {
@@ -516,6 +518,7 @@ fn min_improvement_30s_exact_passes_and_under_fails() {
         now_mono_ms: 10_600,
         alt_facts: alt_short,
         base_facts: base,
+        max_detour_ratio_permille: None,
     });
     assert_eq!(
         eval_res2,
@@ -553,6 +556,7 @@ fn jp_next_checks_target_edge_pair_not_passed() {
         now_mono_ms: 10_600,
         alt_facts: alt_still_passes,
         base_facts: base,
+        max_detour_ratio_permille: None,
     });
     assert_eq!(
         r,
@@ -577,6 +581,7 @@ fn confirm_expires_at_30s_with_dismiss_and_refuses_late_consent() {
             now_mono_ms: 10_600,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -632,6 +637,7 @@ fn commit_after_passing_divergence_keeps_route_and_speaks_no_route() {
             now_mono_ms: 10_600,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -665,6 +671,7 @@ fn commit_after_passing_divergence_keeps_route_and_speaks_no_route() {
             req_id,
             expected_route_key: Some(rk.clone()),
             bundle: alt_bundle,
+            accepted_avoid_transitions: None,
         })
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Stale);
@@ -694,6 +701,7 @@ fn override_commit_succeeds_while_driving_and_supports_undo() {
             now_mono_ms: 13_900,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -732,6 +740,7 @@ fn override_commit_succeeds_while_driving_and_supports_undo() {
             req_id,
             expected_route_key: Some(rk.clone()),
             bundle: alt_bundle,
+            accepted_avoid_transitions: None,
         })
         .expect("override commit must succeed while driving");
     assert_eq!(committed.route_key.route_revision, U64Str(2));
@@ -764,6 +773,7 @@ fn override_commit_succeeds_while_driving_and_supports_undo() {
             req_id: undo_id,
             expected_route_key: Some(committed.route_key),
             bundle: orig,
+            accepted_avoid_transitions: None,
         })
         .unwrap();
     assert_eq!(restored.route_key.route_revision, U64Str(3));
@@ -789,6 +799,7 @@ fn override_priority_order_and_supersede_and_cancel_commit() {
         now_mono_ms: 10_600,
         alt_facts: alt,
         base_facts: base,
+        max_detour_ratio_permille: None,
     });
     tick(&mut s, 10_700, None, vec![]);
 
@@ -811,6 +822,7 @@ fn override_priority_order_and_supersede_and_cancel_commit() {
         now_mono_ms: 10_600,
         alt_facts: alt2,
         base_facts: base2,
+        max_detour_ratio_permille: None,
     });
     tick(&mut s2, 10_700, None, vec![]);
     tick(
@@ -848,6 +860,7 @@ fn override_priority_order_and_supersede_and_cancel_commit() {
         now_mono_ms: 10_600,
         alt_facts: alt3,
         base_facts: base3,
+        max_detour_ratio_permille: None,
     });
     tick(&mut s3, 10_700, None, vec![]);
     let mut dismissed = false;
@@ -884,6 +897,7 @@ fn dict_yes_does_not_transfer_when_confirm_replaced_during_asr() {
             now_mono_ms: 10_600,
             alt_facts: alt.clone(),
             base_facts: base.clone(),
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -927,6 +941,7 @@ fn dict_yes_does_not_transfer_when_confirm_replaced_during_asr() {
             now_mono_ms: 11_500,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -1026,6 +1041,7 @@ fn jp_next_junction_deadline_expires_confirm_before_30s() {
             now_mono_ms: 10_600,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -1069,6 +1085,7 @@ fn consent_with_third_off_route_fix_in_same_tick_is_refused() {
                 now_mono_ms: 10_600,
                 alt_facts: alt,
                 base_facts: base,
+                max_detour_ratio_permille: None,
             }),
             AvoidOfferEvalResult::OverrideOffered { .. }
         ));
@@ -1156,6 +1173,7 @@ fn override_commit_retains_divergence_and_weights_after_expired_undo() {
             now_mono_ms: 10_600,
             alt_facts: alt.clone(),
             base_facts: base.clone(),
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -1187,6 +1205,7 @@ fn override_commit_retains_divergence_and_weights_after_expired_undo() {
             req_id,
             expected_route_key: Some(rk),
             bundle: alt_bundle,
+            accepted_avoid_transitions: None,
         })
         .expect("override commit before divergence must still succeed");
     assert_eq!(committed.route_key.route_revision, U64Str(2));
@@ -1202,6 +1221,7 @@ fn override_commit_retains_divergence_and_weights_after_expired_undo() {
             now_mono_ms: 10_600,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -1239,6 +1259,7 @@ fn override_commit_retains_divergence_and_weights_after_expired_undo() {
             req_id: req_id2,
             expected_route_key: Some(rk2.clone()),
             bundle: alt_bundle2,
+            accepted_avoid_transitions: None,
         })
         .expect_err("must still refuse override commit past divergence after expired undo");
     assert_eq!(err.code, ErrorCode::Stale);
@@ -1261,6 +1282,7 @@ fn outstanding_override_commit_cancelled_on_off_route_and_refused_when_not_track
             now_mono_ms: 10_600,
             alt_facts: alt.clone(),
             base_facts: base.clone(),
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -1306,6 +1328,7 @@ fn outstanding_override_commit_cancelled_on_off_route_and_refused_when_not_track
             req_id,
             expected_route_key: Some(rk.clone()),
             bundle: alt_line(&orig),
+            accepted_avoid_transitions: None,
         })
         .expect_err("late override route_commit after off-route must fail");
     assert_eq!(err.code, ErrorCode::Stale);
@@ -1321,6 +1344,7 @@ fn outstanding_override_commit_cancelled_on_off_route_and_refused_when_not_track
             req_id: "p-init".into(),
             expected_route_key: None,
             bundle: orig2.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1364,6 +1388,7 @@ fn outstanding_override_commit_cancelled_on_off_route_and_refused_when_not_track
             now_mono_ms: 10_600,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -1387,6 +1412,7 @@ fn outstanding_override_commit_cancelled_on_off_route_and_refused_when_not_track
             req_id: req_id2,
             expected_route_key: Some(rk2.clone()),
             bundle: alt_line(&orig2),
+            accepted_avoid_transitions: None,
         })
         .expect_err("override route_commit while Uncertain must fail");
     assert_eq!(err2.code, ErrorCode::Stale);
@@ -1433,6 +1459,7 @@ fn commit_tight_override_session(
             req_id: "plan-1".into(),
             expected_route_key: None,
             bundle: orig.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1508,6 +1535,7 @@ fn commit_tight_override_session(
             now_mono_ms: 10_600,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));
@@ -1541,6 +1569,7 @@ fn commit_tight_override_session(
             req_id: ovr_req_id,
             expected_route_key: Some(rk),
             bundle: alt_line(&orig),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1584,6 +1613,7 @@ fn committed_tight_detour_applies_to_subsequent_avoid_offers_and_restores_on_und
             now_mono_ms: 11_900,
             alt_facts: chip_alt,
             base_facts: chip_base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::Declined {
             reason: AvoidDeclineReason::OverDetourCap,
@@ -1612,6 +1642,7 @@ fn committed_tight_detour_applies_to_subsequent_avoid_offers_and_restores_on_und
             req_id: undo_req_id,
             expected_route_key: Some(rk2),
             bundle: orig.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1648,6 +1679,7 @@ fn committed_tight_detour_applies_to_subsequent_avoid_offers_and_restores_on_und
             now_mono_ms: 12_900,
             alt_facts: chip_alt2,
             base_facts: chip_base2,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::Offered { .. }
     ));
@@ -1687,6 +1719,7 @@ fn tight_detour_expires_before_at_after_deadline_and_resets_on_trip_finish() {
                 now_mono_ms: 39_999,
                 alt_facts: make_facts(&rk2.graph_version, base_rem + 50_000, 0),
                 base_facts: make_facts(&rk2.graph_version, base_rem, 1),
+                max_detour_ratio_permille: None,
             }),
             AvoidOfferEvalResult::Declined {
                 reason: AvoidDeclineReason::OverDetourCap,
@@ -1727,6 +1760,7 @@ fn tight_detour_expires_before_at_after_deadline_and_resets_on_trip_finish() {
                 now_mono_ms: 40_000,
                 alt_facts: make_facts(&rk2.graph_version, base_rem + 50_000, 0),
                 base_facts: make_facts(&rk2.graph_version, base_rem, 1),
+                max_detour_ratio_permille: None,
             }),
             AvoidOfferEvalResult::Declined {
                 reason: AvoidDeclineReason::OverDetourCap,
@@ -1770,6 +1804,7 @@ fn tight_detour_expires_before_at_after_deadline_and_resets_on_trip_finish() {
                 now_mono_ms: 40_400,
                 alt_facts: make_facts(&rk2.graph_version, base_rem_after + 50_000, 0),
                 base_facts: make_facts(&rk2.graph_version, base_rem_after, 1),
+                max_detour_ratio_permille: None,
             }),
             AvoidOfferEvalResult::Offered { .. }
         ));
@@ -1806,6 +1841,7 @@ fn tight_detour_expires_before_at_after_deadline_and_resets_on_trip_finish() {
                 now_mono_ms: 40_001,
                 alt_facts: make_facts(&rk2.graph_version, base_rem + 50_000, 0),
                 base_facts: make_facts(&rk2.graph_version, base_rem, 1),
+                max_detour_ratio_permille: None,
             }),
             AvoidOfferEvalResult::Offered { .. }
         ));
@@ -1981,6 +2017,7 @@ fn intent_contract_profile_applies_l2_weights_max_detour_and_rejects_stale_or_in
             now_mono_ms: 10_600,
             alt_facts: alt_over_user_cap,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::Declined {
             reason: AvoidDeclineReason::OverDetourCap,
@@ -2004,6 +2041,7 @@ fn dictionary_avoid_yes_is_rejected_for_l3_show_confirm() {
             req_id: "p-init".into(),
             expected_route_key: None,
             bundle: orig.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -2037,6 +2075,7 @@ fn dictionary_avoid_yes_is_rejected_for_l3_show_confirm() {
             now_mono_ms: 10_600,
             alt_facts: alt,
             base_facts: base,
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::OverrideOffered { .. }
     ));

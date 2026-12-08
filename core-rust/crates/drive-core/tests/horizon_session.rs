@@ -63,6 +63,7 @@ fn committed() -> (Session, RouteBundle) {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let b = as_committed(&s, b);
@@ -220,6 +221,7 @@ fn reroute_from_fix_then_commit() {
                 req_id: req_id.to_owned(),
                 expected_route_key: Some(guard),
                 bundle: b2.clone(),
+                accepted_avoid_transitions: None,
             })
             .unwrap_err();
         assert_eq!(e.code, contracts::ErrorCode::Stale, "{req_id:?}");
@@ -231,6 +233,7 @@ fn reroute_from_fix_then_commit() {
             req_id: "r2".into(),
             expected_route_key: Some(b.route_key.clone()),
             bundle: b2.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap();
     // r1 had the same guard; it is settled by the route change (E_STALE on both halves)
@@ -239,6 +242,7 @@ fn reroute_from_fix_then_commit() {
             req_id: "r1".into(),
             expected_route_key: Some(r.route_key.clone()),
             bundle: main_line(),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err();
     assert_eq!(e.code, contracts::ErrorCode::Stale);
@@ -354,6 +358,7 @@ fn hold_limit_is_configurable() {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let b = as_committed(&s, b);
@@ -395,6 +400,7 @@ fn held_result_for_a_replaced_route_is_not_committed() {
         req_id: "r9".into(),
         expected_route_key: Some(b.route_key.clone()),
         bundle: b2.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let b2 = as_committed(&s, b2);
@@ -527,6 +533,7 @@ fn group_limits_and_voice_lead_use_the_approach_edge() {
             req_id: "p-init".into(),
             expected_route_key: None,
             bundle: b.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap();
         let h = tick(&mut s, 50_000, Some(fix_xy(&b, 50_000, 0, 0)))
@@ -576,6 +583,7 @@ fn last_junction_expires_after_either_inclusive_limit() {
             req_id: "p-init".into(),
             expected_route_key: None,
             bundle: b.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap();
         for t in [1_000, 2_000] {
@@ -641,6 +649,7 @@ fn roundabout_exit_still_has_a_p1_deadline_after_entrance_passage() {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     tick(&mut s, 40_000, Some(fix_xy(&b, 40_000, 155_000, 0)));
@@ -709,6 +718,7 @@ fn ordinary_junctions_create_no_refs_but_keep_p1_deadlines() {
             req_id: "p-init".into(),
             expected_route_key: None,
             bundle: b.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap();
         let mut seen = 0;
@@ -748,6 +758,7 @@ fn multi_leg_via_does_not_finish_and_group_id_never_crosses_legs() {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let b = as_committed(&s, b);
@@ -811,6 +822,7 @@ fn multi_leg_via_does_not_finish_and_group_id_never_crosses_legs() {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: adjacent.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let h_adj = tick(&mut s2, 1_000, Some(fix_xy(&adjacent, 1_000, 5_000, 0)))

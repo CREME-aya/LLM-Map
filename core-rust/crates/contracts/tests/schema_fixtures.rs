@@ -1262,32 +1262,57 @@ mod tick {
 /// by drive-core's route_bundle tests.)
 #[test]
 fn rust_mirror_agrees_on_route_bundle() {
-    use contracts::route::RouteBundle;
-    let c = compile("route-bundle");
-    let mut n = 0;
+    use contracts::route::{RouteBundle, RouteCommitRequest};
+    let bundle_schema = route_def("RouteBundle");
+    let req_schema = route_def("RouteCommitRequest");
+    let mut n_bundle = 0;
+    let mut n_commit = 0;
     for kind in ["valid", "invalid"] {
         for (schema, path) in fixtures(kind) {
             if schema != "route-bundle" {
                 continue;
             }
-            n += 1;
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
             let v = load(&path);
-            let serde = serde_json::from_value::<RouteBundle>(v.clone());
             let f = path.display();
-            if kind == "valid" {
-                let b = serde.unwrap_or_else(|e| panic!("{f}: {e}"));
-                let back = serde_json::to_value(&b).unwrap();
-                assert_eq!(back, v, "{f}: round trip");
-                assert_eq!(errors(&c, &back), Vec::<String>::new(), "{f}");
+            if name.starts_with("route-bundle.commit-request.") {
+                n_commit += 1;
+                let serde = serde_json::from_value::<RouteCommitRequest>(v.clone());
+                if kind == "valid" {
+                    assert_eq!(errors(&req_schema, &v), Vec::<String>::new(), "{f}");
+                    let r = serde.unwrap_or_else(|e| panic!("{f}: {e}"));
+                    let back = serde_json::to_value(&r).unwrap();
+                    assert_eq!(back, v, "{f}: round trip");
+                    assert_eq!(errors(&req_schema, &back), Vec::<String>::new(), "{f}");
+                } else {
+                    assert!(!req_schema.is_valid(&v), "schema should reject {f}");
+                    assert!(serde.is_err(), "serde should reject {f}");
+                }
             } else {
-                assert!(serde.is_err(), "serde should reject {f}");
+                n_bundle += 1;
+                let serde = serde_json::from_value::<RouteBundle>(v.clone());
+                if kind == "valid" {
+                    assert_eq!(errors(&bundle_schema, &v), Vec::<String>::new(), "{f}");
+                    let b = serde.unwrap_or_else(|e| panic!("{f}: {e}"));
+                    let back = serde_json::to_value(&b).unwrap();
+                    assert_eq!(back, v, "{f}: round trip");
+                    assert_eq!(errors(&bundle_schema, &back), Vec::<String>::new(), "{f}");
+                } else {
+                    assert!(!bundle_schema.is_valid(&v), "schema should reject {f}");
+                    assert!(serde.is_err(), "serde should reject {f}");
+                }
             }
         }
     }
-    assert!(n >= 5, "route-bundle fixtures found: {n}");
+    assert!(n_bundle >= 5, "route-bundle fixtures found: {n_bundle}");
+    assert!(
+        n_commit >= 5,
+        "route-bundle.commit-request fixtures found: {n_commit}"
+    );
     // RouteCommitRequest: req_id is a required non-null string; expected_route_key is
-    // required and nullable; unknown fields rejected.
-    let req = route_def("RouteCommitRequest");
+    // required and nullable; accepted_avoid_transitions is optional non-null array of
+    // {edge_in: U64Str, edge_out: U64Str}; unknown fields rejected.
+    let req = req_schema;
     let rk = serde_json::json!({"trip_id":"t1","trip_revision":"3","route_revision":"7","graph_version":"g"});
     let b = minimal_bundle();
     for (v, ok) in [
@@ -1298,6 +1323,42 @@ fn rust_mirror_agrees_on_route_bundle() {
         (
             serde_json::json!({"req_id": "r1", "expected_route_key": rk, "bundle": b}),
             true,
+        ),
+        (
+            serde_json::json!({
+                "req_id": "r1",
+                "expected_route_key": null,
+                "bundle": b,
+                "accepted_avoid_transitions": [{"edge_in": "1", "edge_out": "2"}]
+            }),
+            true,
+        ),
+        (
+            serde_json::json!({
+                "req_id": "r1",
+                "expected_route_key": null,
+                "bundle": b,
+                "accepted_avoid_transitions": []
+            }),
+            true,
+        ),
+        (
+            serde_json::json!({
+                "req_id": "r1",
+                "expected_route_key": null,
+                "bundle": b,
+                "accepted_avoid_transitions": null
+            }),
+            false,
+        ),
+        (
+            serde_json::json!({
+                "req_id": "r1",
+                "expected_route_key": null,
+                "bundle": b,
+                "accepted_avoid_transitions": [{"edge_in": 1, "edge_out": "2"}]
+            }),
+            false,
         ),
         (
             serde_json::json!({"req_id": null, "expected_route_key": null, "bundle": b}),
@@ -1327,7 +1388,7 @@ fn rust_mirror_agrees_on_route_bundle() {
     ] {
         assert_eq!(req.is_valid(&v), ok, "{v}");
         assert_eq!(
-            serde_json::from_value::<contracts::route::RouteCommitRequest>(v.clone()).is_ok(),
+            serde_json::from_value::<RouteCommitRequest>(v.clone()).is_ok(),
             ok,
             "{v}"
         );

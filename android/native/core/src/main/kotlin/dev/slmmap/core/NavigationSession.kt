@@ -50,6 +50,7 @@ class NavigationSession(
     private val actorDispatcher: CoroutineDispatcher,
     private val config: NavigationSessionConfig = NavigationSessionConfig(),
     private val logger: SessionLogger = SessionLogger.NOOP,
+    private val maxDetourRatioPermilleProvider: () -> Int? = { null },
 ) : Closeable {
 
     enum class LifecycleState {
@@ -100,6 +101,7 @@ class NavigationSession(
 
         data class CommitPlanCandidateCall(
             val reqId: String,
+            val acceptedAvoidTransitions: List<AvoidTransition>? = null,
             val result: CompletableDeferred<RouteCommitOutcome>,
         ) : ActorControl
 
@@ -145,6 +147,7 @@ class NavigationSession(
     private var _currentRouteKey: RouteKey? = null
 
     private var currentRouteBundle: ByteArray? = null
+    private var currentAcceptedAvoidTransitions: List<AvoidTransition>? = null
     private var wakeGeneration: Long = 0L
     private var wakeJob: Job? = null
     private var undoCleanupJob: Job? = null
@@ -182,6 +185,9 @@ class NavigationSession(
         if (initialResume != null) {
             _currentRouteKey = initialResume.first
             currentRouteBundle = initialResume.second
+            currentAcceptedAvoidTransitions = runCatching {
+                WireCodec.extractInitialResumeAcceptedAvoidTransitions(config.sessionConfigJson)
+            }.getOrNull()
         }
         actorJob = actorScope.launch(actorDispatcher) {
             runActorLoop()
@@ -256,13 +262,22 @@ class NavigationSession(
     }
 
     /** Commits an `ok` candidate search from the current plan chosen by the user. */
-    fun commitPlanCandidate(reqId: String): Deferred<RouteCommitOutcome> {
+    fun commitPlanCandidate(
+        reqId: String,
+        acceptedAvoidTransitions: List<AvoidTransition>? = null,
+    ): Deferred<RouteCommitOutcome> {
         val result = CompletableDeferred<RouteCommitOutcome>()
         if (closedFlag.get()) {
             result.complete(RouteCommitOutcome.SessionUnavailable)
             return result
         }
-        controlChannel.trySend(ActorControl.CommitPlanCandidateCall(reqId = reqId, result = result))
+        controlChannel.trySend(
+            ActorControl.CommitPlanCandidateCall(
+                reqId = reqId,
+                acceptedAvoidTransitions = acceptedAvoidTransitions,
+                result = result,
+            ),
+        )
         return result
     }
 
@@ -698,6 +713,12 @@ class NavigationSession(
                     )
                     scheduleUndoCleanup()
                 }
+                val previousKey = _currentRouteKey
+                if (previousKey != null &&
+                    (previousKey.tripId != newRouteKey.tripId || previousKey.graphVersion != newRouteKey.graphVersion)
+                ) {
+                    currentAcceptedAvoidTransitions = null
+                }
                 _currentRouteKey = newRouteKey
                 currentRouteBundle = bundleForCommit
                 if (isUndo) {
@@ -777,6 +798,7 @@ class NavigationSession(
             nowMonoMs = evalNow,
             altFactsJson = altFacts,
             baseFactsJson = baseFacts,
+            maxDetourRatioPermille = maxDetourRatioPermilleProvider(),
         )
         val rawResp = coreApi.avoidOfferEval(sessionHandle, reqBytes)
         when (val env = WireCodec.decodeEnvelope(rawResp)) {
@@ -859,12 +881,22 @@ class NavigationSession(
             reqId = call.reqId,
             expectedRouteKey = _currentRouteKey,
             bundleJson = bundle,
+            acceptedAvoidTransitions = call.acceptedAvoidTransitions,
         )
         val rawResp = coreApi.routeCommit(sessionHandle, reqBytes)
         when (val env = WireCodec.decodeEnvelope(rawResp)) {
             is DcEnvelope.Ok -> {
                 consecutivePanicCount = 0
                 val newKey = WireCodec.decodeRouteCommitRouteKey(env.data)
+                val previousKey = _currentRouteKey
+                val sameTripAndGraph = previousKey != null &&
+                    previousKey.tripId == newKey.tripId &&
+                    previousKey.graphVersion == newKey.graphVersion
+                if (call.acceptedAvoidTransitions != null) {
+                    currentAcceptedAvoidTransitions = call.acceptedAvoidTransitions.toList()
+                } else if (!sameTripAndGraph) {
+                    currentAcceptedAvoidTransitions = null
+                }
                 _currentRouteKey = newKey
                 currentRouteBundle = bundle
                 dropSearchArtifacts(call.reqId)
@@ -944,6 +976,7 @@ class NavigationSession(
                 baseConfigJson = config.sessionConfigJson,
                 routeBundleJson = routeBundle,
                 routeKey = routeKey,
+                acceptedAvoidTransitions = currentAcceptedAvoidTransitions,
             )
         } else {
             config.sessionConfigJson

@@ -302,6 +302,7 @@ fn commit_initial(s: &mut Session, b: &RouteBundle) -> RouteKey {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: b.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap()
     .route_key
@@ -460,6 +461,7 @@ fn drive_override_to_confirm(
         now_mono_ms: t0 + 500,
         alt_facts: make_facts(&rk.graph_version, alt_eta_ms, 0, 0),
         base_facts: make_facts(&rk.graph_version, base_eta_ms, 2, 0),
+        max_detour_ratio_permille: None,
     });
     assert!(
         matches!(res, AvoidOfferEvalResult::OverrideOffered { .. }),
@@ -504,6 +506,7 @@ fn drive_avoid_to_offered(
         now_mono_ms: t0 + 400,
         alt_facts: make_facts(&rk.graph_version, alt_eta, 0, 0),
         base_facts: make_facts(&rk.graph_version, base_eta, base_right, base_narrow),
+        max_detour_ratio_permille: None,
     });
     match eval {
         AvoidOfferEvalResult::Offered { avoid_offer } => (req_id, avoid_offer),
@@ -709,6 +712,7 @@ fn override_confirm_emits_with_show_confirm_signed_delta_and_stops_on_all_dismis
             req_id: "reroute-ovr".into(),
             expected_route_key: Some(rk1.clone()),
             bundle: b2,
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -756,6 +760,7 @@ fn override_confirm_emits_with_show_confirm_signed_delta_and_stops_on_all_dismis
             now_mono_ms: 11_100,
             alt_facts: make_facts(&rk1.graph_version, 660_000, 0, 0),
             base_facts: make_facts(&rk1.graph_version, 600_000, 2, 0),
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::Declined {
             reason: contracts::facts::AvoidDeclineReason::NoPendingResult,
@@ -1150,6 +1155,7 @@ fn avoid_chip_max_5_per_trip_persists_across_route_changes_resets_new_trip_and_i
             req_id: reroute_req,
             expected_route_key: Some(rk1),
             bundle: reroute_bundle.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1201,6 +1207,7 @@ fn avoid_chip_max_5_per_trip_persists_across_route_changes_resets_new_trip_and_i
             req_id: av_req,
             expected_route_key: Some(rk2),
             bundle: av_bundle.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1235,6 +1242,7 @@ fn avoid_chip_max_5_per_trip_persists_across_route_changes_resets_new_trip_and_i
             req_id: undo_req_id,
             expected_route_key: Some(rk3),
             bundle: reroute_bundle.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1284,6 +1292,7 @@ fn avoid_chip_max_5_per_trip_persists_across_route_changes_resets_new_trip_and_i
             req_id: ovr_req2,
             expected_route_key: Some(rk4),
             bundle: ovr_bundle.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1367,6 +1376,7 @@ fn route_revision_change_stops_old_p2_blocks_stale_events_and_allows_new_revisio
             req_id: "reroute-rev2".into(),
             expected_route_key: Some(rk1.clone()),
             bundle: b2.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;
@@ -1438,6 +1448,7 @@ fn route_revision_change_stops_old_p2_blocks_stale_events_and_allows_new_revisio
             now_mono_ms: old_deadline - 1,
             alt_facts: make_facts(&rk1.graph_version, 100_000, 0, 0),
             base_facts: make_facts(&rk1.graph_version, 100_000, 1, 0),
+            max_detour_ratio_permille: None,
         }),
         AvoidOfferEvalResult::Declined {
             reason: contracts::facts::AvoidDeclineReason::NoPendingResult,
@@ -1497,6 +1508,7 @@ fn route_revision_change_while_unspoken_old_offer_pending_emits_zero_old_p2() {
             req_id: "reroute-early".into(),
             expected_route_key: Some(rk1),
             bundle: b2,
+            accepted_avoid_transitions: None,
         })
         .unwrap()
         .route_key;

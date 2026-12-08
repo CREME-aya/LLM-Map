@@ -138,6 +138,7 @@ fn resume_preserves_route_key_starts_uncertain_then_tracks_and_next_commit_incre
             req_id,
             expected_route_key: Some(resumed_rk),
             bundle: orig,
+            accepted_avoid_transitions: None,
         })
         .unwrap();
     assert_eq!(committed.route_key.route_revision, U64Str(6));

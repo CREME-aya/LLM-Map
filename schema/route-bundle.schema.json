@@ -2,16 +2,40 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://slm-map.invalid/schema/route-bundle.schema.json",
   "title": "RouteBundle (route body for dc_route_commit)",
-  "description": "Route body passed once to dc_route_commit (docs 04 §3.1). Mirrors contracts::route (core-rust). Rust only aligns the vehicle on this route (no road network). Fixed-point contract (provisional, team proposal): each chunk has origin_e7 {lat, lon} (1e-7 deg) and k_lat_q16 / k_lon_q16 = cm per 1e-7 deg in Q16 (u32), computed once by C++ (k_lon uses cos(lat)); dx_cm = round_q16((lon_e7 - origin.lon) * k_lon_q16), dy_cm = round_q16((lat_e7 - origin.lat) * k_lat_q16) with i64 intermediates and round_q16(v) = (v + 2^15) >> 16 (arithmetic shift, exact halves toward +inf). A chunk is valid for a fix inside the bounding box of its points plus a 1 km margin; near a boundary Rust converts with both chunks and takes the smaller lateral distance (tie: smaller along). Distances exist per leg (seg_along_cm) and for the whole route (along_route_start_cm + leg value = along_route_cm). Checks JSON Schema cannot express (chunk continuity, edge coverage, ordering, totals) are done by Rust on load (E_SCHEMA). The root is a RouteBundle; dc_route_commit takes #/$defs/RouteCommitRequest.",
-  "$ref": "#/$defs/RouteBundle",
+  "description": "Route body passed once to dc_route_commit (docs 04 §3.1) and the dc_route_commit request envelope RouteCommitRequest (02 §2.1 #9). Mirrors contracts::route (core-rust). Rust only aligns the vehicle on this route (no road network). Fixed-point contract (provisional, team proposal): each chunk has origin_e7 {lat, lon} (1e-7 deg) and k_lat_q16 / k_lon_q16 = cm per 1e-7 deg in Q16 (u32), computed once by C++ (k_lon uses cos(lat)); dx_cm = round_q16((lon_e7 - origin.lon) * k_lon_q16), dy_cm = round_q16((lat_e7 - origin.lat) * k_lat_q16) with i64 intermediates and round_q16(v) = (v + 2^15) >> 16 (arithmetic shift, exact halves toward +inf). A chunk is valid for a fix inside the bounding box of its points plus a 1 km margin; near a boundary Rust converts with both chunks and takes the smaller lateral distance (tie: smaller along). Distances exist per leg (seg_along_cm) and for the whole route (along_route_start_cm + leg value = along_route_cm). Checks JSON Schema cannot express (chunk continuity, edge coverage, ordering, totals) are done by Rust on load (E_SCHEMA). The root accepts either a RouteBundle or a RouteCommitRequest; validate against #/$defs/<Name> for a specific type.",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/RouteBundle"
+    },
+    {
+      "$ref": "#/$defs/RouteCommitRequest"
+    }
+  ],
   "$defs": {
     "U32": {
       "type": "integer",
       "minimum": 0,
       "maximum": 4294967295
     },
+    "AvoidTransition": {
+      "description": "Directed edge transition (edge_in, edge_out) (U64Str) accepted by the user in pre-departure comparison (04 §4.3 item 5, provisional).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "edge_in",
+        "edge_out"
+      ],
+      "properties": {
+        "edge_in": {
+          "$ref": "common.schema.json#/$defs/U64Str"
+        },
+        "edge_out": {
+          "$ref": "common.schema.json#/$defs/U64Str"
+        }
+      }
+    },
     "RouteCommitRequest": {
-      "description": "dc_route_commit input {req_id, expected_route_key, bundle} (02 §2.1 #9). req_id is mandatory (null or omitted -> E_SCHEMA): it must name either (1) an unsettled planner_cmds commit{req_id, route_key} Rust emitted (or undo-<req_id>), or (2) an ok candidate search of the current plan while its commit window is open (closed on next plan, after one candidate commits -> E_STALE, or once driving -> E_FORBIDDEN_WHILE_DRIVING). expected_route_key = guard: the current route's key, or null when no route is committed yet; must equal the current route (E_STALE otherwise). bundle.route_key carries route_revision \"0\"; Rust assigns current + 1 (first route: 1; never reset on trip_revision + 1) and returns the key in the result {route_key, legs, segments, maneuvers}.",
+      "description": "dc_route_commit input {req_id, expected_route_key, bundle, accepted_avoid_transitions?} (02 §2.1 #9, 04 §4.3 item 5). req_id is mandatory (null or omitted -> E_SCHEMA): it must name either (1) an unsettled planner_cmds commit{req_id, route_key} Rust emitted (or undo-<req_id>), or (2) an ok candidate search of the current plan while its commit window is open (closed on next plan, after one candidate commits -> E_STALE, or once driving -> E_FORBIDDEN_WHILE_DRIVING). expected_route_key = guard: the current route's key, or null when no route is committed yet; must equal the current route (E_STALE otherwise). bundle.route_key carries route_revision \"0\"; Rust assigns current + 1 (first route: 1; never reset on trip_revision + 1) and returns the key in the result {route_key, legs, segments, maneuvers}. Optional accepted_avoid_transitions (provisional): when present, replaces the trip's pre-departure accepted (edge_in, edge_out) transitions excluded from avoid-chip offers; when omitted, preserves the previous set while trip_id and graph_version stay the same.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -36,6 +60,13 @@
         },
         "bundle": {
           "$ref": "#/$defs/RouteBundle"
+        },
+        "accepted_avoid_transitions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AvoidTransition"
+          },
+          "description": "Optional (provisional, 04 §4.3 item 5): directed (edge_in, edge_out) transitions accepted by the user in pre-departure comparison, excluded from driving-time avoid-chip offers (badges stay shown). Present replaces the current set (empty array clears); omitted preserves the previous set while trip_id and graph_version match."
         }
       }
     },

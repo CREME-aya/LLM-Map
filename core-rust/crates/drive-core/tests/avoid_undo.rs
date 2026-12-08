@@ -180,6 +180,7 @@ fn offered_on(orig: RouteBundle) -> (Session, RouteBundle, AvoidOffer, RouteKey)
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: orig.clone(),
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let k = key(&s);
@@ -206,6 +207,7 @@ fn offered_on(orig: RouteBundle) -> (Session, RouteBundle, AvoidOffer, RouteKey)
                 b.counts.right_unprotected = 1;
                 b
             },
+            max_detour_ratio_permille: None,
         })
     else {
         panic!("not offered");
@@ -236,6 +238,7 @@ fn load(c: &mut Consented, avoid: RouteBundle) -> RouteKey {
         req_id: "r1".into(),
         expected_route_key: Some(c.orig_key.clone()),
         bundle: avoid,
+        accepted_avoid_transitions: None,
     })
     .unwrap()
     .route_key
@@ -359,6 +362,7 @@ fn undo_route_must_be_passed_with_revision_zero() {
             req_id: req_id.clone(),
             expected_route_key: Some(guard.clone()),
             bundle: held.clone(),
+            accepted_avoid_transitions: None,
         })
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::Schema);
@@ -370,6 +374,7 @@ fn undo_route_must_be_passed_with_revision_zero() {
             req_id: req_id.clone(),
             expected_route_key: Some(guard),
             bundle: held,
+            accepted_avoid_transitions: None,
         })
         .unwrap();
     assert_eq!(r.route_key.route_revision, U64Str(3));
@@ -525,6 +530,7 @@ fn load_raw(c: &mut Consented) -> Result<RouteKey, ErrorCode> {
         req_id: "r1".into(),
         expected_route_key: Some(c.orig_key.clone()),
         bundle: avoid,
+        accepted_avoid_transitions: None,
     })
     .map(|r| r.route_key)
     .map_err(|e| e.code)
@@ -570,6 +576,7 @@ fn undo_before_the_avoid_route_is_loaded_cancels_the_commit() {
         req_id: "p-init".into(),
         expected_route_key: None,
         bundle: main,
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     let o = tick(&mut s, 1_000, None, vec![tap(1_000, "avoid-r1", "undo")]);
@@ -733,6 +740,7 @@ fn undone_route_does_not_offer_the_same_junction_again() {
         req_id,
         expected_route_key: Some(guard),
         bundle: held,
+        accepted_avoid_transitions: None,
     })
     .unwrap();
     for (i, t) in [5_000u64, 5_500, 6_000].into_iter().enumerate() {
